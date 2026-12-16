@@ -1,29 +1,35 @@
 #!/usr/bin/env python3
-"""md — a self-contained Markdown reader for your terminal and browser.
+"""markdown — a self-contained Markdown reader for your terminal and browser.
 
 Requires Python 3.10+; browser mode also requires a modern web browser.
 All rendering code is embedded below. No pip, npm, CDN, account, or API key.
 
 Quick start:
-    chmod +x md
-    ./md README.md
-    ./md -ui README.md
-    ./md -ui --demo
-    ./md --help
+    chmod +x markdown
+    ./markdown README.md
+    ./markdown -ui README.md
+    ./markdown -ui --edit README.md
+    ./markdown -ui --demo
+    ./markdown --export html README.md
+    ./markdown README.md -o guide.pdf
+    ./markdown --help
 
 The browser server listens only on 127.0.0.1 and stops with Ctrl+C.
-The document is read-only. Relative resources are resolved inside the document's
+Documents are read-only unless --edit or --split is used. Add --no-autosave
+to preview edits without writing until you click Save or press Ctrl+S.
+Relative resources are resolved inside the document's
 parent directory; use --root /path/to/project for links into sibling directories.
 Bundled renderers work offline. Remote images/media still need their original
 sites unless --offline is used, which blocks those requests too.
 
 Copyright (c) 2026. This launcher and its original renderer code are MIT licensed.
-Embedded third-party software retains its own licenses; run md --licenses.
+Embedded third-party software retains its own licenses; run markdown --licenses.
 """
 
 import argparse
 import base64
 import codecs
+from contextlib import contextmanager
 import hashlib
 import html
 import io
@@ -42,14 +48,21 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import weakref
 import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Reading does not require advisory locks.
 
 
 VERSION = "1.0.0"
 BUNDLE_SHA256 = "efae8556c0256d1bb79fe949d49f1bc3636c9e427272ffa9623c8265930e0cdc"
 MAX_DOCUMENT_BYTES = 32 * 1024 * 1024
+ACCESS_ACL = "system.posix_acl_access"
 MARKDOWN_SUFFIXES = {".md", ".markdown", ".mdown", ".mkd", ".mkdn", ".mdx"}
 # MDX files are read as Markdown; embedded JavaScript is never executed.
 MEDIA_SUFFIXES = {
@@ -77,34 +90,209 @@ class Bundle:
         self.archive = zipfile.ZipFile(io.BytesIO(data), "r")
 
     def read(self, name):
-        return self.archive.read(name)
+        # Adapt the original UI and examples without rebuilding the pinned
+        # dependency archive or changing Markdown extensions and syntax names.
+        if name == 'web/tools.js':
+            return TOOLS_JS.encode('utf-8')
+        if name == 'web/portable.css':
+            return self.archive.read('web/app.css')
+        if name == "web/editor.js":
+            return EDITOR_JS.encode("utf-8")
+        data = self.archive.read(name)
+        if name == "demo.md":
+            return re.sub(rb"(?<![.\w])md\b", b"markdown", data)
+        if name == "LICENSES.txt":
+            return data.replace(b"md 1.0.0", b"markdown 1.0.0", 1)
+        if name == "web/app.css":
+            return data + EDITOR_CSS.encode("utf-8")
+        if name == "web/app.js":
+            # The pinned reader de-duplicates reloads by revision. Give each
+            # draft its own revision instead of the fixed inline sentinel.
+            for old, new, count in (
+                (b'revision:"embedded"', b'revision:window.MD_CONFIG.previewRevision??"embedded"', 1),
+                (b'"Reading view"', b'(window.MD_CONFIG.text==null?"Reading view":"Editor")', 2),
+                (br"\u2014 md`", br"\u2014 markdown`", 1),
+                # Keep existing observers alive for a verified prose-only DOM
+                # update. A full render still owns cleanup, math and diagrams.
+                (b'xyi(),XDt.reset();', b'delete document.documentElement.dataset.mdReady;XDt.reset();', 1),
+                (b'Qc.article.innerHTML=Kh.sanitize(l,Ayi)',
+                 b'const clean=Kh.sanitize(l,Ayi);if(xg.updateProse?.(clean,a)){'
+                 b'Qc.sourceCode.textContent=t;document.documentElement.dataset.mdReady="true";'
+                 b'window.dispatchEvent(new CustomEvent("md:rendered",'
+                 b'{detail:{math:a.math.length,diagrams:a.specials.length,revision:KDt}}));return}'
+                 b'xyi(),Qc.article.innerHTML=clean', 1),
+                # Preserve parser line numbers (including skipped front matter)
+                # for navigation. Avoid guessing headings with a second parser.
+                (b'let h=Byi(t);l=h.metadata+',
+                 b'let h=Byi(t);a.skipped=t.slice(0,t.length-h.markdown.length).split("\\n").length-1;l=h.metadata+', 1),
+                (b'function slo(t,e){var r=new e("html_inline","",0),i=X9t?',
+                 b'function slo(t,e){var r=new e("html_inline","",0);r.meta={generatedTask:true};var i=X9t?', 1),
+                (b'var Tyi=WYe.renderer.rules.fence;',
+                 b'xg.taskKey=crypto.getRandomValues(new Uint32Array(4)).join("-");'
+                 b'WYe.core.ruler.push("mapTasks",state=>{for(const t of state.tokens){'
+                 b'if(t.type!=="inline"||!t.map)continue;const c=t.children?.[0];'
+                 b'if(c?.type==="html_inline"&&c.meta?.generatedTask)c.content=c.content.replace("<input ",'
+                 b'`<input data-markdown-task="${xg.taskKey}:${t.map[0]+state.env.skipped}" `)}});'
+                 b'if(typeof xg.text==="string"){xg.editorBlocks=(text,out)=>WYe.block.parse(text,WYe,{},out);'
+                 b'WYe.renderer.rules.heading_open=(ts,i,opt,env,renderer)=>{'
+                 b'if(ts[i].map)ts[i].attrSet("data-source-row",String(ts[i].map[0]+env.skipped));'
+                 b'return renderer.renderToken(ts,i,opt)}}var Tyi=WYe.renderer.rules.fence;', 1),
+                (b'md<span>_</span>', b'markdown<span>_</span>', 1),
+            ):
+                if data.count(old) != count:
+                    raise ValueError("embedded reader does not match the expected UI hooks")
+                data = data.replace(old, new)
+        return data
 
     def text(self, name):
         return self.read(name).decode("utf-8")
 
 
+def check_root(root, expected):
+    if not os.path.samestat(root.lstat(), expected):
+        raise FileNotFoundError('document root changed')
+
+
+def find_documents(root, encoding, query='', *, root_fd=None):
+    """Bound work per query. Return one excerpt per file, no persistent index."""
+    if not hasattr(os, 'fwalk'):
+        raise ValueError('directory search requires secure directory descriptors')
+    expected = root.lstat() if root_fd is None else os.fstat(root_fd)
+    if not stat.S_ISDIR(expected.st_mode):
+        raise ValueError('search requires a directory')
+    check_root(root, expected)
+    needle = query.strip().casefold()
+    if len(needle) > 256:
+        raise ValueError('search text is too long')
+    budget = 64 * 1024 * 1024
+    hits = []
+    incomplete = False
+    visited = 0
+
+    def skipped(error):
+        nonlocal incomplete
+        incomplete = True
+
+    # fwalk verifies each directory before descending. Open files relative to
+    # that same descriptor, never by re-traversing a mutable path prefix.
+    top = root if root_fd is None else '.'
+    for current, dirs, files, fd in os.fwalk(top, dir_fd=root_fd, follow_symlinks=False, onerror=skipped):
+        if not visited and not os.path.samestat(os.fstat(fd), expected):
+            raise FileNotFoundError('document root changed')
+        folder = Path(current).relative_to(top)
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in ('node_modules', '__pycache__')
+                         and '\\' not in d)
+        visited += 1
+        if visited > 10000:
+            incomplete = True
+            break
+        for name in sorted(files):
+            path = folder / name
+            if name.startswith('.') or path.suffix.lower() not in MARKDOWN_SUFFIXES or '\\' in name:
+                continue
+            visited += 1
+            if visited > 10000:
+                incomplete = True
+                break
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                rel = path.as_posix()
+                rel.encode('utf-8')
+                if info.st_size > MAX_DOCUMENT_BYTES:
+                    incomplete = True
+                    continue
+                rank = 1 if needle in rel.casefold() else 3
+                row, snippet = None, ''
+                if needle and info.st_size <= min(4 * 1024 * 1024, budget):
+                    budget -= info.st_size
+                    with open_regular(name, dir_fd=fd, expected=info) as handle:
+                        data = handle.read(info.st_size + 1)
+                    for i, text in enumerate(decode_document(data, encoding).splitlines(), 1):
+                        folded = text.casefold()
+                        pos = folded.find(needle)
+                        if pos < 0:
+                            continue
+                        score = 0 if re.match(r'^ {0,3}#{1,6}\s', text) else 2
+                        if score < rank:
+                            rank, row = score, i
+                            if len(folded) != len(text):
+                                # Only remap a winning excerpt. A match can start
+                                # inside an expansion such as ß → ss.
+                                remaining = pos
+                                for pos, char in enumerate(text):
+                                    remaining -= len(char.casefold())
+                                    if remaining < 0:
+                                        break
+                            snippet = text[max(0, pos-55):pos+115].strip()[:200]
+                        if rank == 0:
+                            break
+                elif needle:
+                    incomplete = True
+                if rank < 3:
+                    hits.append((rank, rel.casefold(), dict(path=rel, line=row, snippet=snippet)))
+            except (ValueError, OSError, RuntimeError):
+                incomplete = True
+    if not visited:
+        raise FileNotFoundError('document root unavailable')
+    check_root(root, expected)
+    hits.sort(key=lambda item: item[:2])
+    return [entry[2] for entry in hits], incomplete
+
+
 class DocumentStore:
-    def __init__(self, root, encoding, source=None, virtual_text=None, virtual_name=None):
+    def __init__(self, root, encoding, source=None, virtual_text=None, virtual_name=None, *, browse=False):
         self.root = root.resolve(strict=True)
-        if not self.root.is_dir():
+        self.root_stat = self.root.lstat()
+        if not stat.S_ISDIR(self.root_stat.st_mode):
             raise ValueError("--root must be a directory")
+        self.browse = browse
+        self.root_fd = None
+        if hasattr(os, 'fwalk'):
+            # Keep the original directory alive across requests, even if its
+            # name is removed and the filesystem would otherwise reuse its inode.
+            self.root_fd = os.open(self.root, getattr(os, 'O_PATH', os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW)
+            weakref.finalize(self, os.close, self.root_fd)
+            if not os.path.samestat(self.root_stat, os.fstat(self.root_fd)):
+                raise FileNotFoundError('document root changed')
+        elif browse:
+            raise ValueError('directory search requires secure directory descriptors')
         self.encoding = encoding
         self.virtual = {}
-        if source is not None:
+
+        if browse and source == self.root:
+            docs, _ = self.search()
+            docs.sort(key=lambda entry: Path(entry['path']).stem.casefold() != 'readme' or '/' in entry['path'])
+            for entry in docs:
+                try:
+                    self.read(entry['path'])
+                    self.initial = entry['path']
+                    break
+                except (OSError, ValueError):
+                    continue
+            else:
+                raise ValueError('no readable Markdown files in the directory')
+        elif source is not None:
             source = source.resolve(strict=True)
             try:
                 self.initial = source.relative_to(self.root).as_posix()
+                self.parent_stat = source.parent.stat()
             except ValueError:
                 raise ValueError("the Markdown file must be inside --root") from None
         else:
             self.initial = virtual_name or "stdin.md"
             self.virtual[self.initial] = virtual_text or ""
 
+    def search(self, query=''):
+        return find_documents(self.root, self.encoding, query, root_fd=self.root_fd)
+
     def resolve(self, name):
+        check_root(self.root, self.root_stat)
         if not name or "\x00" in name or "\\" in name:
             raise FileNotFoundError("invalid resource path")
         rel = Path(name)
-        if rel.is_absolute():
+        if rel.is_absolute() or '..' in rel.parts:
             raise FileNotFoundError("resource is outside the document root")
         try:
             path = (self.root / rel).resolve(strict=True)
@@ -115,48 +303,245 @@ class DocumentStore:
             path.relative_to(self.root)
         except ValueError:
             raise FileNotFoundError("resource is outside the document root") from None
+        if self.browse and path != self.root / rel:
+            raise FileNotFoundError('links cannot be opened in folder mode')
         if not path.is_file():
             raise FileNotFoundError("resource is not a regular file")
         return path
 
+    @contextmanager
+    def open_resource(self, path):
+        if self.root_fd is None:  # Platforms without fwalk retain the plain reader.
+            with open_regular(path) as handle:
+                yield handle
+            return
+        parts = path.relative_to(self.root).parts
+        if not parts:
+            raise FileNotFoundError('invalid resource path')
+        parent = os.dup(self.root_fd)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, getattr(os, 'O_PATH', os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            with open_regular(parts[-1], dir_fd=parent, expected=info) as handle:
+                check_root(self.root, self.root_stat)
+                yield handle
+        finally:
+            os.close(parent)
+
     def read(self, name):
         if name in self.virtual:
             text = self.virtual[name]
+            raw = text.encode("utf-8")
         else:
-            text = read_document(self.resolve(name), self.encoding)
-        revision = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            with self.open_resource(self.resolve(name)) as handle:
+                raw = read_limited(handle)
+            text = decode_document(raw, self.encoding)
+        # Compare the original bytes, including any BOM and newline convention.
+        revision = hashlib.sha256(raw).hexdigest()
         return {"text": text, "title": Path(name).name, "path": name, "revision": revision}
+
+    def save(self, text, revision):
+        # Never take the destination path from a write request.
+        path = self.root / self.initial
+        if not edit_supported() or self.virtual or self.resolve(self.initial) != path:
+            raise PermissionError("not the original document")
+        with (locked_parent(path.parent, self.parent_stat) as parent_fd,
+              open_regular(path.name, dir_fd=parent_fd) as source):
+            info = os.fstat(source.fileno())
+            if info.st_nlink != 1 or info.st_uid != os.geteuid():
+                raise PermissionError("not a single owned regular file")
+            if not info.st_mode & 0o222 or not os.access(path.name, os.W_OK, dir_fd=parent_fd):
+                raise PermissionError("file is read-only")
+            raw = read_limited(source)
+            if hashlib.sha256(raw).hexdigest() != revision:
+                raise EditConflict
+            data = encode_edit(raw, text, self.encoding)
+            if len(data) > MAX_DOCUMENT_BYTES:
+                raise ValueError("document exceeds the 32 MiB limit")
+            if raw != data:
+                replace_document(path.name, parent_fd, source.fileno(), info, data)
+            return hashlib.sha256(data).hexdigest()
 
     def stamp(self, name):
         if name in self.virtual:
             return ("virtual", name)
         try:
-            info = self.resolve(name).stat()
+            with self.open_resource(self.resolve(name)) as handle:
+                info = os.fstat(handle.fileno())
             return (info.st_mtime_ns, info.st_size, info.st_ino)
-        except OSError:
+        except (OSError, ValueError):
             return None
 
 
-def open_regular(path):
+class EditConflict(Exception):
+    """The original file changed while the browser had an unsaved draft."""
+
+
+class EditLocked(Exception):
+    """Another writer held the directory lock past the save deadline."""
+
+
+def encode_edit(raw, text, encoding):
+    # utf-8-sig is the default for reading, but must not add a new BOM.
+    if codecs.lookup(encoding).name == "utf-8-sig":
+        encoding = "utf-8"
+    original = raw.decode(encoding)
+    bom = original[:len(original) - len(original.lstrip("\ufeff"))]
+    if original.encode(encoding) != raw:
+        raise ValueError("This encoding cannot safely round-trip the original file.")
+    match = re.search(r"\r\n|\r|\n", original)
+    newline = match[0] if match else "\n"
+    remainder = original.replace(newline, "")
+    if "\n" in remainder or "\r" in remainder:
+        raise ValueError("Mixed line endings. Normalize the file before editing.")
+    if text.startswith("\ufeff") or "\r" in text:
+        raise ValueError("Expected normalized Markdown text.")
+    data = (bom + text.replace("\n", newline)).encode(encoding)
+    if decode_document(data, encoding) != text:
+        raise ValueError("This encoding cannot safely round-trip the draft.")
+    return data
+
+
+def edit_supported():
+    return sys.platform == "linux" and hasattr(fcntl, "flock") and all(hasattr(os, name) for name in (
+        "fchown", "fchmod", "listxattr", "getxattr", "setxattr", "removexattr"))
+
+
+@contextmanager
+def locked_parent(parent, expected):
+    # Each save opens a fresh descriptor. Unlike the document inode, this
+    # directory is stable across replacements by other threads and processes.
+    fd = os.open(parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        if not os.path.samestat(os.fstat(fd), expected):
+            raise EditConflict
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise EditLocked from None
+                time.sleep(min(0.025, remaining))
+            except OSError as exc:
+                raise PermissionError("cannot lock document directory") from exc
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def access_metadata(fd):
+    try:
+        names = os.listxattr(fd)
+        if any("acl" in name.lower() and name != ACCESS_ACL for name in names):
+            raise PermissionError("unsupported access controls")
+        acl = os.getxattr(fd, ACCESS_ACL) if ACCESS_ACL in names else None
+        labels = {name: os.getxattr(fd, name) for name in names if name.startswith("security.")}
+        return acl, labels
+    except (OSError, TypeError, NotImplementedError) as exc:
+        raise PermissionError("cannot verify access controls") from exc
+
+
+def preserve_permissions(source_fd, fd, info, expected):
+    # chmod can unmask named users in a default ACL inherited from the parent.
+    # Verify the group and ACL before enabling any group or world access.
+    try:
+        if os.fstat(fd).st_gid != info.st_gid:
+            os.fchown(fd, -1, info.st_gid)
+            if os.fstat(fd).st_gid != info.st_gid:
+                raise PermissionError("cannot restore group")
+        acl, labels = expected
+        inherited, current_labels = access_metadata(fd)
+        if current_labels != labels or access_metadata(source_fd) != expected:
+            raise PermissionError("access controls changed")
+        if inherited != acl:
+            if acl is None:
+                os.removexattr(fd, ACCESS_ACL)
+            else:
+                os.setxattr(fd, ACCESS_ACL, acl)
+            if access_metadata(fd) != expected:
+                raise PermissionError("cannot restore access controls")
+        os.fchmod(fd, stat.S_IMODE(info.st_mode))
+        actual = os.fstat(fd)
+        if (actual.st_uid != info.st_uid or actual.st_gid != info.st_gid
+                or actual.st_mode != info.st_mode):
+            raise PermissionError("permissions changed")
+    except (OSError, TypeError, NotImplementedError) as exc:
+        raise PermissionError("cannot preserve file permissions") from exc
+
+
+def replace_document(target, parent_fd, source_fd, info, data):
+    # Use a private sibling so readers see either the old or the complete new
+    # file. Keep rename and cleanup relative to the locked directory.
+    temp = ".markdown-" + secrets.token_hex(16) + ".tmp"
+    fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent_fd)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            private = os.fstat(fd)
+            if private.st_uid != info.st_uid or private.st_mode & 0o077:
+                raise PermissionError("cannot create a private temporary file")
+            # Even a 0600 sibling can have a less restrictive SELinux label.
+            # Never copy privileged xattrs or write a draft under another label.
+            expected = access_metadata(source_fd)
+            if access_metadata(fd)[1] != expected[1]:
+                raise PermissionError("different security labels")
+            out.write(data)
+            out.flush()
+            preserve_permissions(source_fd, fd, info, expected)
+            os.fsync(fd)
+            if access_metadata(fd) != expected or access_metadata(source_fd) != expected:
+                raise PermissionError("access controls changed")
+        # Advisory locks cannot stop unrelated writers from racing the final
+        # stat and rename. Recheck the original as late as possible.
+        current = os.stat(target, dir_fd=parent_fd, follow_symlinks=False)
+        if (not os.path.samestat(info, current) or info.st_ctime_ns != current.st_ctime_ns
+                or info.st_mtime_ns != current.st_mtime_ns or info.st_size != current.st_size):
+            raise EditConflict
+        os.replace(temp, target, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    except BaseException:
+        os.unlink(temp, dir_fd=parent_fd)
+        raise
+
+
+def open_regular(path, *, dir_fd=None, expected=None):
     # A FIFO blocks in open() before a later fstat() can reject it. Nonblocking
     # open keeps special files from hanging the reader; ordinary files are
     # unaffected. O_NONBLOCK is absent on Windows, which has no POSIX FIFOs.
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if dir_fd is not None:
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(path, flags, dir_fd=dir_fd)
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError("input must be a regular file")
+        if expected is not None and not os.path.samestat(info, expected):
+            raise FileNotFoundError('document changed while opening')
         return os.fdopen(descriptor, "rb")
     except BaseException:
         os.close(descriptor)
         raise
 
 
-def read_document(path, encoding):
+def read_bytes(path):
     with open_regular(path) as handle:
-        data = handle.read(MAX_DOCUMENT_BYTES + 1)
+        return read_limited(handle)
+
+
+def read_limited(handle):
+    data = handle.read(MAX_DOCUMENT_BYTES + 1)
     if len(data) > MAX_DOCUMENT_BYTES:
         raise ValueError("document exceeds the 32 MiB reader limit")
-    return decode_document(data, encoding)
+    return data
+
+
+def read_document(path, encoding):
+    return decode_document(read_bytes(path), encoding)
 
 
 def decode_document(data, encoding):
@@ -173,6 +558,1381 @@ def read_stdin(encoding):
     if len(value) > MAX_DOCUMENT_BYTES:
         raise ValueError("standard input exceeds the 32 MiB reader limit")
     return decode_document(value, encoding) if isinstance(value, bytes) else value
+
+
+TOOLS_JS = r"""
+// Browser downloads and unattended CLI exports use exactly the same snapshot.
+(() => {
+  'use strict';
+  const config = window.MD_CONFIG, app = document.getElementById('app');
+  const article = app.querySelector('article.markdown-body');
+  const actions = app.querySelector('.reader-actions');
+  function element(tag, text, cls) {
+    const el = document.createElement(tag);
+    if (text != null) el.textContent = text;
+    if (cls) el.className = cls;
+    return el;
+  }
+  function action(label, callback) {
+    const button = element('button', label);
+    button.type = 'button';
+    button.onclick = callback;
+    return button;
+  }
+  if (config.filesUrl) {
+    const files = element('dialog', null, 'document-dialog file-browser');
+    files.setAttribute('aria-label', 'Browse Markdown');
+    const input = element('input'), status = element('p'), results = element('div', null, 'file-results');
+    input.type = 'search';
+    input.placeholder = 'Search filenames, headings and text';
+    input.setAttribute('aria-label', 'Search documents');
+    input.maxLength = 256;
+    status.setAttribute('role','status');
+    const close = action('Close', () => files.close());
+    const more = action('More files', () => load(true));
+    files.append(close, element('h2', 'Markdown files'), input, status, results, more);
+    document.body.append(files);
+    let timer, request;
+    async function load(append = false) {
+      const controller = request = new AbortController();
+      status.textContent = 'Searching…';
+      more.hidden = true;
+      const query = new URLSearchParams({q:input.value, offset:append ? results.childElementCount : 0});
+      try {
+        const response = await fetch(config.filesUrl + '?' + query, {signal:controller.signal});
+        if (!response.ok) throw Error();
+        const data = await response.json();
+        if (controller.signal.aborted) return;
+        if (!append) results.replaceChildren();
+        for (const entry of data.files) {
+          const link = element('a');
+          link.href = config.fileRoot + entry.path.split('/').map(encodeURIComponent).join('/');
+          if (config.currentFile === entry.path) {
+            link.setAttribute('aria-current','page');
+            link.onclick = event => { event.preventDefault(); files.close(); };
+          } else if (app.querySelector('.editor-pane')) {
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.title = 'Open read-only in a new tab';
+            link.onclick = () => files.close();
+          }
+          link.append(element('b',entry.path));
+          if (entry.snippet) link.append(element('span', `Line ${entry.line} · ${entry.snippet}`));
+          results.append(link);
+        }
+        more.hidden = results.childElementCount >= data.count;
+        status.textContent = `${data.count} document${data.count===1?'':'s'}` +
+          (data.incomplete ? ' · Some files skipped or matched by name only.' : '') +
+          (app.querySelector('.editor-pane') ? ' · Other files open read-only in a new tab.' : '');
+      } catch {
+        if (!controller.signal.aborted) status.textContent = 'Unable to search. Check the reader connection.';
+      }
+    }
+    input.oninput = () => {
+      request?.abort(); clearTimeout(timer);
+      results.replaceChildren(); more.hidden = true;
+      timer = setTimeout(load, 240);
+    };
+    input.onkeydown = event => {
+      if (event.key === 'Enter') results.firstElementChild?.click();
+      if (event.key === 'ArrowDown') results.firstElementChild?.focus();
+    };
+    files.onclose = () => { clearTimeout(timer); request?.abort(); };
+    function openFiles() {
+      input.value = ''; results.replaceChildren();
+      files.showModal(); input.focus(); load();
+    }
+    actions.prepend(action('Files', openFiles));
+    if (new URL(location.href).searchParams.get('files') === '1') {
+      history.replaceState(null, '', location.pathname + location.hash);
+      openFiles();
+    }
+  }
+
+  // Only the task plugin can mark an input with this render session's key.
+  // Raw HTML checkboxes are never translated into edits, even with a matching class.
+  const progress = element('div', null, 'task-progress reader-only');
+  progress.hidden = true;
+  article.before(progress);
+  function tasks() {
+    const prefix = config.taskKey + ':';
+    const inputs = [...article.querySelectorAll('input.task-list-item-checkbox')]
+      .filter(node => node.dataset.markdownTask?.startsWith(prefix));
+    progress.hidden = !inputs.length;
+    if (!inputs.length) return;
+    const editing = !!config.checkTask;
+    const count = element('strong');
+    count.setAttribute('role','status');
+    function update() { count.textContent = `${inputs.filter(n => n.checked).length}/${inputs.length} tasks`; }
+    progress.replaceChildren(count, element('span', editing ? 'Changes edit the source' : 'This view only'));
+    if (!editing) progress.append(action('Reset tasks', () => {
+      inputs.forEach(n => { n.checked = n.defaultChecked; });
+      update();
+    }));
+    for (const node of inputs) {
+      const index = Number(node.dataset.markdownTask.slice(prefix.length));
+      node.setAttribute('aria-label', node.parentElement.textContent.trim().split('\n')[0].slice(0,120) || 'Task');
+      node.disabled = false;
+      node.onchange = () => {
+        if (editing && !config.checkTask(index, node.checked)) node.checked = node.defaultChecked;
+        update();
+      };
+    }
+    update();
+  }
+
+  const originals = new WeakMap();
+  function tableTools(table) {
+    const body = table.tBodies[0], headers = table.tHead?.rows[0];
+    if (!body || !headers || body.rows.length < 2 || table.tBodies.length > 1 || originals.has(table) ||
+        table.parentElement.closest('table') || table.querySelector('table,[rowspan],[colspan]')) return;
+    const rows = [...body.rows];
+    if (rows.some(row => row.cells.length !== headers.cells.length)) return;
+    originals.set(table, rows);
+    const panel = element('details', null, 'table-tools reader-only');
+    const search = element('input'), select = element('select');
+    search.type = 'search'; search.placeholder = 'Filter rows'; search.setAttribute('aria-label','Filter rows');
+    select.setAttribute('aria-label','Sort column');
+    select.add(new Option('Original order',''));
+    [...headers.cells].forEach((cell,i) => select.add(new Option(cell.textContent.trim() || `Column ${i+1}`,i)));
+    const status = element('span');
+    status.setAttribute('role','status');
+    const collator = new Intl.Collator(undefined, {numeric:true, sensitivity:'base'});
+    let descending = false;
+    function filter() {
+      const term = search.value.toLowerCase().trim();
+      for (const row of rows) row.hidden = !row.textContent.toLowerCase().includes(term);
+      status.textContent = `${rows.filter(r => !r.hidden).length}/${rows.length} rows`;
+    }
+    function sort() {
+      const column = select.value;
+      const sorted = rows.slice();
+      if (column !== '') {
+        const values = new Map(rows.map(r => [r,r.cells[Number(column)].textContent.trim()]));
+        const numeric = [...values.values()].every(v => /^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(v));
+        sorted.sort((a,b) => (descending ? -1 : 1) * (numeric ? Number(values.get(a))-Number(values.get(b)) :
+                                                              collator.compare(values.get(a),values.get(b))));
+      }
+      direction.disabled = column === '';
+      direction.textContent = descending ? 'Ascending' : 'Descending';
+      for (const row of sorted) body.append(row);
+      filter();
+    }
+    const direction = action('Descending', () => { descending = !descending; sort(); });
+    direction.disabled = true;
+    const reset = action('Reset table', () => { descending = false; search.value = select.value = ''; sort(); });
+    search.oninput = filter;
+    select.onchange = () => { descending = false; sort(); };
+    panel.append(element('summary','Table tools'), search, select, direction, reset, status);
+    table.before(panel);
+    filter();
+  }
+  function decorate() {
+    tasks();
+    article.querySelectorAll('.table-scroll > table').forEach(tableTools);
+  }
+  window.addEventListener('md:rendered', decorate);
+  if (document.documentElement.dataset.mdReady) decorate();
+
+  function resetSnapshot(copy) {
+    const live = article.querySelectorAll('table');
+    copy.querySelectorAll('table').forEach((table, i) => {
+      const original = originals.get(live[i]);
+      if (!original) return;
+      const body = table.tBodies[0];
+      const rows = new Map([...live[i].tBodies[0].rows].map((r,j) => [r,body.rows[j]]));
+      for (const row of original) {
+        const target = rows.get(row);
+        target.hidden = false;
+        body.append(target);
+      }
+    });
+    copy.querySelectorAll('input[type=checkbox]').forEach(n => { n.checked = n.defaultChecked; });
+  }
+
+  const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+  const policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
+  const printStyle = `
+    .portable { max-width: 54rem; margin: 2rem auto; background: var(--paper); border-radius: 12px; }
+    .portable .svg-viewport { position: static; padding: 1em; }
+    .portable .svg-viewport > svg { transform: none !important; width: 100% !important; max-height: 78vh; }
+    .portable .visual-stage { height: auto !important; min-height: 0; cursor: auto; }
+    .portable .visual-stage img { display: block; margin: auto; }
+    .portable .missing-asset { color: var(--muted); font-style: italic; }
+    .portable mjx-container[display=true] { display: block; text-align: center; }
+    .portable mjx-container svg { overflow: visible; }
+    @media (max-width: 55rem) { .portable { margin: 0; border-radius: 0; } }
+    @page { margin: 17mm 16mm 18mm; }
+    @media print {
+      .portable { margin: 0; max-width: none; padding: 0; print-color-adjust: exact; }
+      .portable .svg-viewport > svg, .portable img { max-height: 200mm; object-fit: contain; }
+      .portable table { table-layout: fixed; overflow-wrap: anywhere; }
+      .portable .md-math-display, .portable .code-card { overflow: visible; }
+      .portable .md-math-display svg { max-width: 100%; }
+      .portable tr, .portable blockquote { break-inside: avoid; }
+    }`;
+
+  async function imageData(src) {
+    const url = new URL(src, document.baseURI);
+    // Only decoded pixels, never raw adjacent files or cross-origin requests.
+    if (!(url.origin === location.origin && url.pathname.startsWith(config.fileRoot)) &&
+        !/^data:image\/(?:gif|png|jpeg|webp|avif|bmp|svg\+xml)[;,]/i.test(src)) throw Error();
+    const image = new Image();
+    image.src = url.href;
+    await image.decode();
+    const canvas = element('canvas');
+    const {naturalWidth:w, naturalHeight:h} = image;
+    if (!w || !h || w*h > 24000000) throw Error();
+    canvas.width = w; canvas.height = h;
+    canvas.getContext('2d').drawImage(image, 0, 0);
+    const data = canvas.toDataURL('image/png');
+    if (!data.startsWith('data:image/png;')) throw Error();
+    return data;
+  }
+
+  async function snapshot(print = false) {
+    // Wait through the editor debounce, typesetting, diagram layout and canvas paint.
+    const input = app.querySelector('.editor-pane textarea');
+    const ready = () => document.documentElement.dataset.mdReady &&
+      (!input || (!input.disabled && input.value === window.mdReader.getSource()));
+    const deadline = performance.now() + 30000;
+    do {
+      if (performance.now() > deadline) throw Error('Preview is not ready. Check the document and retry.');
+      await frame(); await frame();
+    } while (!ready());
+    const out = document.implementation.createHTMLDocument('');
+    out.head.innerHTML = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}">
+      <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer">`;
+    out.title = article.querySelector('h1')?.textContent.replace(/#$/, '').trim() || config.fileName;
+    out.documentElement.lang = 'en';
+    out.documentElement.dataset.theme = document.documentElement.dataset.theme;
+    const copy = out.importNode(article, true);
+    resetSnapshot(copy);
+    copy.hidden = false;
+    copy.className = 'markdown-body portable';
+    out.body.append(copy);
+    const canvases = article.querySelectorAll('canvas');
+    copy.querySelectorAll('canvas').forEach((node, index) => {
+      const image = out.createElement('img');
+      image.alt = node.getAttribute('aria-label') || 'Model';
+      image.src = canvases[index].toDataURL('image/png');
+      node.replaceWith(image);
+    });
+    copy.querySelectorAll('script,link,base,meta,iframe,object,embed,form,textarea,select,button,template,source,track,' +
+      '.heading-anchor,.visual-toolbar,.reading-tools,.reader-only').forEach(node => node.remove());
+    copy.querySelectorAll('.visual-source').forEach(el => {
+      if (el.parentElement.querySelector('.visual-error')) el.classList.remove('visual-source');
+      else el.remove();
+    });
+    copy.querySelectorAll('details').forEach(el => { if (print) el.open = true; });
+    for (const node of copy.querySelectorAll('*')) {
+      for (const {name, value} of [...node.attributes]) {
+        const attr = name.toLowerCase();
+        if (/^(on|data-)|^(?:srcdoc|srcset|autofocus|formaction|contenteditable|background|poster|ping|action|nonce|target|download|loading|tabindex)$/.test(attr) ||
+            (attr === 'src' && node.localName !== 'img')) node.removeAttribute(name);
+        if (attr === 'href' || attr === 'xlink:href') {
+          if (!value.startsWith('#') && !(node.localName === 'a' && /^(?:https?:\/\/|mailto:)/i.test(value)))
+            node.removeAttribute(name);
+        }
+      }
+      if (node.localName === 'input') {
+        node.disabled = true;
+        node.toggleAttribute('checked', node.checked);
+      }
+      if (node.localName === 'style' && /<\/style|@import/i.test(node.textContent)) node.remove();
+    }
+    let skipped = 0, bytes = 0;
+    for (const media of copy.querySelectorAll('img,video,audio')) {
+      const src = media.getAttribute('src');
+      let pixels;
+      try {
+        if (!src || media.localName !== 'img') throw Error();
+        pixels = await imageData(src);
+      } catch {
+        const alt = media.getAttribute('alt') || media.localName;
+        media.replaceWith(element('span', `[${alt} — not embedded]`, 'missing-asset'));
+        skipped++;
+        continue;
+      }
+      if ((bytes += pixels.length) > 64000000) throw Error('Embedded images exceed the 64 MB export limit.');
+      media.setAttribute('src', pixels);
+    }
+    const sheet = await fetch(config.assetBase + 'portable.css');
+    if (!sheet.ok) throw Error('Cannot load the bundled stylesheet.');
+    const style = out.createElement('style');
+    style.textContent = await sheet.text() + '\n' + printStyle;
+    out.head.append(style);
+    if (print === 'preview') return {copy, skipped};
+    if (print) {
+      // CLI-only target: print just the static article, not the live workspace.
+      document.head.replaceChildren(...out.head.childNodes);
+      document.body.replaceChildren(copy);
+      await Promise.all([...document.images].map(img => img.decode()));
+      await document.fonts.ready;
+      await frame();
+      return {skipped};
+    }
+    const html = '<!doctype html>' + out.documentElement.outerHTML;
+    if (html.includes(config.fileRoot.split('/')[1])) throw Error('The private reader address cannot be exported.');
+    return {html, skipped};
+  }
+  window.markdownSnapshot = snapshot;
+
+  const dialog = element('dialog', null, 'document-dialog');
+  dialog.setAttribute('aria-label', 'Export document');
+  const title = element('h2', 'Export document');
+  const note = element('p', 'Uses the current preview, including unsaved edits. Local images are embedded; remote media are omitted.');
+  const message = element('p');
+  message.setAttribute('role', 'status');
+  const download = action('Download HTML', async () => {
+    download.disabled = true;
+    message.textContent = 'Preparing snapshot…';
+    try {
+      const {html, skipped} = await snapshot();
+      const a = element('a');
+      a.download = config.fileName.replace(/\.[^.]+$/, '') + '.html';
+      a.href = URL.createObjectURL(new Blob([html], {type:'text/html;charset=utf-8'}));
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      if (skipped) message.textContent = `Downloaded with ${skipped} unavailable or external media item(s) omitted.`;
+      else dialog.close();
+    } catch (err) { message.textContent = err.message; }
+    finally { download.disabled = false; }
+  });
+  const printButton = action('Print / Save as PDF', async () => {
+    printButton.disabled = true;
+    message.textContent = 'Preparing print layout…';
+    let copy;
+    const style = element('style', printStyle + `
+      @media screen { body > .print-document { display: none; } }
+      @media print { body > #app { display: none !important; } }`);
+    const cleanup = () => { copy?.remove(); style.remove(); window.removeEventListener('afterprint', cleanup); };
+    try {
+      ({copy} = await snapshot('preview'));
+      copy.classList.add('print-document');
+      document.head.append(style);
+      document.body.append(copy);
+      await Promise.all([...copy.querySelectorAll('img')].map(img => img.decode()));
+      if (!dialog.open) return cleanup();
+      dialog.close();
+      window.addEventListener('afterprint', cleanup, {once:true});
+      window.print();
+    } catch (err) { cleanup(); message.textContent = err.message; }
+    finally { printButton.disabled = false; }
+  });
+  note.textContent += ' For PDF, turn off browser headers and footers to omit the local address.';
+  dialog.append(title, note, message, download, printButton, action('Close', () => dialog.close()));
+  document.body.append(dialog);
+  actions.append(action('Export', () => { message.textContent = ''; dialog.showModal(); }));
+})();
+"""
+
+
+# The editor feeds drafts to the bundled reader's in-memory document mode.
+# Use the same sanitizer, theme, diagrams and math as normal browsing.
+EDITOR_JS = r"""
+(() => {
+  'use strict';
+  const config = window.MD_CONFIG;
+  const app = document.getElementById('app');
+  const layout = app.querySelector('.reader-layout');
+  const main = app.querySelector('.reader-main');
+  const actions = app.querySelector('.reader-actions');
+  const split = document.createElement('button');
+  split.textContent = 'Split';
+  split.title = 'Show or hide the Markdown editor';
+  split.setAttribute('aria-controls', 'markdown-editor');
+  actions.querySelector('button[aria-pressed]').replaceWith(split);
+  const pane = document.createElement('section');
+  pane.className = 'editor-pane';
+  pane.innerHTML = `
+    <div class="pane-heading"><label for="markdown-editor">Markdown source</label>
+      <button type="button" class="show-outline">Outline</button>
+      <span class="save-info"><span class="save-status" role="status"></span>
+        <button type="button" class="save-now" title="Save now (Ctrl/⌘ S)">Save</button></span></div>
+    <div class="save-warning" hidden><span role="alert"></span>
+      <button class="compare" hidden>Compare</button><button class="download" hidden>Download draft</button>
+      <button class="reload">Reload from disk</button></div>
+    <div class="edit-tools" role="group" aria-label="Formatting">
+      <button data-format="bold" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
+      <button data-format="italic" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
+      <button data-format="code" title="Inline code (Ctrl+E)" aria-label="Inline code">&lt;/&gt;</button>
+      <button data-format="link" title="Insert link (Ctrl+K)">Link</button>
+      <button data-format="bullet" title="Bullet list (Ctrl+Shift+8)" aria-label="Bullet list">• List</button>
+      <button data-format="number" title="Numbered list (Ctrl+Shift+7)" aria-label="Numbered list">1. List</button>
+      <button data-format="quote" title="Blockquote (Ctrl+Shift+.)">Quote</button>
+      <button class="show-find" title="Find and replace (Ctrl+F / Ctrl+H)">Find</button>
+    </div>
+    <div class="find-bar" role="search" aria-label="Source search" hidden>
+      <div><input aria-label="Find in source" placeholder="Find in source" autocomplete="off">
+        <span class="find-status" role="status"></span>
+        <button aria-label="Previous match" title="Previous (Shift+Enter)">↑</button>
+        <button aria-label="Next match" title="Next (Enter)">↓</button>
+        <button aria-label="Close search" title="Close (Esc)">×</button></div>
+      <div><input aria-label="Replace with" placeholder="Replace with" autocomplete="off">
+        <button>Replace</button><button>Replace all</button></div>
+    </div>
+    <div class="source-surface">
+      <div class="source-mirror" aria-hidden="true"></div>
+      <textarea id="markdown-editor" spellcheck="false" autocapitalize="off"
+        autocomplete="off" autocorrect="off" disabled></textarea></div>
+    <div class="editor-stats"><span class="doc-counts"></span><span class="cursor-position"></span>
+      <span class="save-mode"></span></div>`;
+  layout.insertBefore(pane, main);
+  const input = pane.querySelector('textarea');
+  // Keep the native textarea as the only editable surface: browser undo,
+  // selection, screen readers and IME do not have to deal with syntax spans.
+  const mirror = pane.querySelector('.source-mirror');
+  const counts = pane.querySelector('.doc-counts');
+  const position = pane.querySelector('.cursor-position');
+  pane.querySelector('.save-mode').textContent = config.autosave ? 'Autosave on' : 'Manual save';
+  let lines = [''], starts = [0];
+  const codeLines = new Set();
+  function lineAt(offset) {
+    let low = 0, high = starts.length;
+    while (low + 1 < high) {
+      const mid = (low + high) >> 1;
+      if (starts[mid] <= offset) low = mid;
+      else high = mid;
+    }
+    return low;
+  }
+  function lineStart(index) {
+    if (!Number.isInteger(index) || index < 0) return;
+    if (lines.length) return starts[index];
+    // Plain mode has no line map. Scan only when a heading is chosen.
+    const value = input.value;
+    let offset = 0;
+    for (let i = 0; i < index; i++) {
+      offset = value.indexOf('\n', offset) + 1;
+      if (!offset) return;
+    }
+    return offset;
+  }
+  function updateCursor() {
+    if (!lines.length) {
+      position.textContent = `Offset ${input.selectionStart}`;
+      return;
+    }
+    const offset = input.selectionDirection === 'backward' ? input.selectionStart : input.selectionEnd;
+    const index = lineAt(offset);
+    position.textContent = `Ln ${index + 1}, Col ${offset - starts[index] + 1}`;
+  }
+  document.addEventListener('selectionchange', () => {
+    if (document.activeElement === input) updateCursor();
+  });
+  function alignSource() {
+    mirror.style.width = input.clientWidth + 'px';
+    mirror.style.transform = `translateY(${-input.scrollTop}px)`;
+  }
+  // Measure wrapping on demand, without building a node for every line.
+  function plainTop(offset, mark) {
+    alignSource();
+    const value = input.value;
+    const layer = mark ? mirror : mirror.cloneNode();
+    const target = mark || document.createElement('span');
+    layer.replaceChildren(value.slice(0, offset), target);
+    if (mark) {
+      // Include the rest of this line so a match inside a word wraps with it.
+      const end = offset + mark.textContent.length, newline = value.indexOf('\n', end);
+      layer.append(value.slice(end, newline < 0 ? value.length : newline));
+    } else {
+      target.textContent = '.';
+      mirror.before(layer);
+    }
+    const top = target.offsetTop;
+    if (!mark) layer.remove();
+    return top;
+  }
+  input.addEventListener('scroll', alignSource, {passive: true});
+  new ResizeObserver(alignSource).observe(input);
+
+  const tokenStyle = {'`':'code', '*':'strong', '_':'strong', '[':'link', '!':'link', '~':'strike'};
+  function paintLine(text, index) {
+    const row = document.createElement('div');
+    row.className = 'source-line';
+    row.dataset.number = index + 1;
+    if (codeLines.has(index)) row.classList.add('source-code');
+    else if (/^ {0,3}#{1,6}(?:\s|$)/.test(text)) row.classList.add('source-heading');
+    else if (/^\s*>/.test(text)) row.classList.add('source-quote');
+    else if (/^\s*(?:[-+*]|\d+[.)])\s/.test(text)) row.classList.add('source-list');
+    if (codeLines.has(index) || text.length > 4096) {
+      row.textContent = text;
+      return row;
+    }
+    const tokens = /`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|!?\[[^\]]*\]\([^)]*\)|\*[^*\s][^*]*\*|\b_[^_\s][^_]*_\b/g;
+    let offset = 0;
+    for (const match of text.matchAll(tokens)) {
+      const part = document.createElement('span');
+      part.className = 'source-' + tokenStyle[match[0][0]];
+      part.textContent = match[0];
+      row.append(text.slice(offset, match.index), part);
+      offset = match.index + match[0].length;
+    }
+    row.append(text.slice(offset));
+    return row;
+  }
+  function updateSource() {
+    search.hidden = true;
+    const value = input.value;
+    // Don't allocate millions of strings/DOM nodes for an unusually large
+    // source. Empty line maps disable automatic formatting, not native edits.
+    lines = value.length <= 300000 ? value.split('\n', 8001) : [];
+    if (lines.length > 8000) lines = [];
+    starts = [];
+    codeLines.clear();
+    mirror.replaceChildren();
+    mirror.parentElement.classList.toggle('highlighted', !!lines.length);
+    if (!lines.length) {
+      counts.textContent = `Plain source · ${value.length} chars`;
+      updateCursor();
+      return;
+    }
+    let offset = 0;
+    for (const line of lines) {
+      starts.push(offset);
+      offset += line.length + 1;
+    }
+    // Ask the reader's block parser about list and quote containers before
+    // editing, without waiting for the debounced preview or rendering HTML.
+    if (/`{3}|~{3}| {4}|\t/.test(value)) {
+      const blocks = [];
+      try {
+        config.editorBlocks(value, blocks);
+        for (const {type, map} of blocks) {
+          if (!map || (type !== 'fence' && type !== 'code_block')) continue;
+          for (let i = map[0]; i < map[1]; i++) codeLines.add(i);
+        }
+      } catch {
+        // If parsing fails, keep native editing rather than guessing.
+        lines.forEach((_, i) => codeLines.add(i));
+      }
+    }
+    const words = value.match(/[\p{L}\p{N}]+(?:['’_-][\p{L}\p{N}]+)*/gu)?.length || 0;
+    counts.textContent = `${words} word${words === 1 ? '' : 's'} · ${lines.length} line${lines.length === 1 ? '' : 's'}`;
+    updateCursor();
+    const rows = document.createDocumentFragment();
+    lines.forEach((line, index) => rows.append(paintLine(line, index)));
+    mirror.append(rows);
+    alignSource();
+  }
+
+  // Use one native editing transaction so Ctrl+Z also undoes replace-all.
+  function insert(start, end, value, selectStart = value.length, selectEnd = selectStart) {
+    if (input.disabled) return;
+    input.focus({preventScroll: true});
+    input.setSelectionRange(start, end);
+    const previous = generation;
+    document.execCommand(value ? 'insertText' : 'delete', false, value);
+    if (generation === previous) {
+      input.setRangeText(value, start, end, 'end');
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+    }
+    input.setSelectionRange(start + selectStart, start + selectEnd);
+    updateCursor();
+  }
+  config.checkTask = (index, checked) => {
+    if (!document.documentElement.dataset.mdReady || input.disabled || input.value !== window.mdReader.getSource()) return false;
+    const offset = lineStart(index);
+    if (offset == null) return false;
+    const row = input.value.slice(offset, offset + 512).split('\n')[0];
+    // Each list level can have its own blockquote prefix on this source line.
+    const match = row.match(/^[ \t]*(?:(?:>[ \t]*)*(?:[-+*]|\d{1,9}[.)])[ \t]+)+\[([ xX])\](?=[ \t])/);
+    if (!match || (match[1] !== ' ') === checked) return false;
+    const point = offset + match[0].length - 2;
+    insert(point, point + 1, checked ? 'x' : ' ');
+    preview();
+    return true;
+  };
+  function format(action) {
+    const a = input.selectionStart, b = input.selectionEnd;
+    const selection = input.value.slice(a, b);
+    const mark = {bold: '**', italic: '*', code: '`'}[action];
+    if (mark) {
+      const bounds = input.value.slice(Math.max(0, a - mark.length), a) === mark &&
+                     input.value.slice(b, b + mark.length) === mark;
+      if (bounds) insert(a - mark.length, b + mark.length, selection, 0, selection.length);
+      else insert(a, b, mark + selection + mark, mark.length, mark.length + selection.length);
+    } else if (action === 'link') {
+      const label = selection || 'link';
+      const offset = label.length + 3;
+      insert(a, b, `[${label}](https://)`, offset, offset + 8);
+    } else {
+      const start = a ? input.value.lastIndexOf('\n', a - 1) + 1 : 0;
+      const stop = input.value.indexOf('\n', Math.max(a, b - 1));
+      const end = stop < 0 ? input.value.length : stop;
+      const block = input.value.slice(start, end).split('\n').map((line, i) => {
+        const prefix = action === 'number' ? `${i + 1}. ` : action === 'bullet' ? '- ' : '> ';
+        return line.replace(/^(\s*)/, '$1' + prefix);
+      }).join('\n');
+      insert(start, end, block, a === b ? block.length : 0, block.length);
+    }
+  }
+  pane.querySelectorAll('[data-format]').forEach(button => {
+    button.onclick = () => format(button.dataset.format);
+  });
+  // Clipboard pixels stay in the explicitly selected document. No upload
+  // handler, arbitrary path parameter or orphaned file when the user undoes.
+  const imageStatus = document.createElement('div');
+  imageStatus.className = 'image-status';
+  imageStatus.setAttribute('role','status');
+  imageStatus.hidden = true;
+  pane.querySelector('.edit-tools').after(imageStatus);
+  let imageNotice;
+  function imageMessage(text) {
+    clearTimeout(imageNotice);
+    imageStatus.textContent = text;
+    imageStatus.hidden = !text;
+    imageNotice = setTimeout(() => { imageStatus.hidden = true; }, 6000);
+  }
+  async function addImage(files) {
+    const file = files[0];
+    if (files.length !== 1 || !/^image\/(png|jpeg|webp)$/.test(file.type) || file.size > 4*1024*1024)
+      return imageMessage('Choose one PNG, JPEG or WebP image up to 4 MiB.');
+    const start = input.selectionStart, end = input.selectionEnd, revision = generation;
+    if (codeLines.has(lineAt(start))) return imageMessage('Place the cursor outside a code block.');
+    let pixels;
+    try {
+      pixels = await createImageBitmap(file);
+      if (pixels.width * pixels.height > 12000000) return imageMessage('Choose an image under 12 megapixels.');
+      const canvas = document.createElement('canvas');
+      canvas.width = pixels.width; canvas.height = pixels.height;
+      canvas.getContext('2d').drawImage(pixels, 0, 0);
+      const src = canvas.toDataURL(file.type === 'image/jpeg' ? 'image/jpeg' : 'image/png', .92);
+      if (!src.startsWith('data:image/') || src.length > 6*1024*1024)
+        return imageMessage('Image is too large to embed. Use a smaller image or a relative link.');
+      if (revision !== generation || start !== input.selectionStart || end !== input.selectionEnd)
+        return imageMessage('Selection changed. Paste the image again.');
+      const caption = input.value.slice(start, end).trim() || 'Image';
+      if (caption.length > 250 || caption.includes('\n')) return imageMessage('Select a short caption or place the cursor.');
+      const alt = caption.replace(/[\\[\]*_`<>]/g, '\\$&');
+      const markup = `![${alt}](${src})`;
+      if (new Blob([input.value, markup]).size > 32*1024*1024) return imageMessage('Document would exceed 32 MiB.');
+      insert(start, end, markup, 2, 2 + alt.length);
+      imageMessage('Image embedded. Edit the selected alt text or use Undo to remove it.');
+    } catch { imageMessage('Unable to decode the image.'); }
+    finally { pixels?.close(); }
+  }
+  input.addEventListener('dragover', event => {
+    if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+  });
+  input.addEventListener('drop', event => {
+    if (!event.dataTransfer?.files.length) return;
+    event.preventDefault();
+    addImage(event.dataTransfer.files);
+  });
+
+  input.addEventListener('paste', event => {
+    if (event.clipboardData?.files?.length) {
+      event.preventDefault();
+      return addImage(event.clipboardData.files);
+    }
+    const a = input.selectionStart, b = input.selectionEnd;
+    const index = lineAt(a);
+    if (!lines.length || a === b || index !== lineAt(b) || codeLines.has(index)) return;
+    // Ctrl+K selects the destination, not a new label. Let the browser
+    // replace any selection inside an existing destination verbatim.
+    const before = lines[index].slice(0, a - starts[index]);
+    const open = before.lastIndexOf('](');
+    if (open !== -1) {
+      let depth = 1;
+      for (let i = open + 2; i < before.length && depth; i++) {
+        if (before[i] === '\\') i++;
+        else if (before[i] === '(') depth++;
+        else if (before[i] === ')') depth--;
+      }
+      if (depth) return;
+    }
+    const url = event.clipboardData?.getData('text/plain').trim();
+    if (!url || !/^https?:\/\/[^\s<>]+$/i.test(url)) return;
+    try { new URL(url); } catch { return; }
+    event.preventDefault();
+    const label = input.value.slice(a, b).replace(/([\\[\]])/g, '\\$1');
+    insert(a, b, `[${label}](${url.replaceAll('(', '%28').replaceAll(')', '%29')})`);
+  });
+  input.addEventListener('keydown', event => {
+    if (event.isComposing || event.altKey) return;
+    if (event.ctrlKey || event.metaKey) {
+      const key = event.shiftKey ? event.code : event.key.toLowerCase();
+      const action = {b: 'bold', i: 'italic', e: 'code', k: 'link',
+                      Digit7: 'number', Digit8: 'bullet', Period: 'quote'}[key];
+      if (action) {
+        event.preventDefault();
+        format(action);
+      }
+      return;
+    }
+    if (event.key !== 'Enter' || event.shiftKey || input.selectionStart !== input.selectionEnd) return;
+    const offset = input.selectionStart, index = lineAt(offset);
+    if (!lines.length || codeLines.has(index)) return;
+    const line = lines[index];
+    const match = line.match(/^(\s*(?:>\s*)*)(?:([-+*]|(\d{1,9})([.)]))([ \t]+)(\[[ xX]\][ \t]+)?)?/);
+    const [prefix, indent, bullet, number, delimiter, space, task] = match;
+    if ((!bullet && !indent.includes('>')) || offset < starts[index] + prefix.length) return;
+    event.preventDefault();
+    if (!line.slice(prefix.length).trim()) {
+      insert(starts[index], starts[index] + line.length, '');
+      return;
+    }
+    const marker = number ? String(Number(number) + 1) + delimiter : bullet;
+    insert(offset, offset, '\n' + indent + (marker ? marker + space : '') + (task ? '[ ] ' : ''));
+  });
+
+  const search = pane.querySelector('.find-bar');
+  const [query, replacement] = search.querySelectorAll('input');
+  const [previous, next, close, one, all] = search.querySelectorAll('button');
+  const found = search.querySelector('.find-status');
+  let matches = [], current = 0;
+  function clearMatch() {
+    if (!lines.length) {
+      mirror.replaceChildren();
+      return;
+    }
+    const row = mirror.querySelector('mark')?.parentElement;
+    if (!row) return;
+    const index = Number(row.dataset.number) - 1;
+    row.replaceWith(paintLine(lines[index], index));
+  }
+  function showMatch() {
+    clearMatch();
+    const offset = matches[current];
+    for (const control of [previous, next, one, all]) control.disabled = offset == null;
+    if (matches.length >= 100000) all.disabled = true;
+    found.textContent = offset == null ? (query.value ? 'No matches' : '') : `${current + 1} of ${matches.length}`;
+    if (offset == null) return;
+    input.setSelectionRange(offset, offset + query.value.length);
+    // A textarea's native selection disappears while the search box is focused.
+    const mark = document.createElement('mark');
+    mark.textContent = query.value;
+    let top;
+    if (lines.length) {
+      const index = lineAt(offset), row = mirror.children[index];
+      const start = offset - starts[index];
+      row.replaceChildren(lines[index].slice(0, start), mark, lines[index].slice(start + query.value.length));
+      top = row.offsetTop + mark.offsetTop;
+    } else top = plainTop(offset, mark);
+    input.scrollTop = top - input.clientHeight / 3;
+    alignSource();
+    updateCursor();
+  }
+  function findMatches(after = 0) {
+    matches = [];
+    const value = input.value, needle = query.value;
+    if (needle) {
+      let offset = value.indexOf(needle);
+      while (offset !== -1 && matches.length < 100000) {
+        matches.push(offset);
+        offset = value.indexOf(needle, offset + needle.length);
+      }
+    }
+    current = Math.max(0, matches.findIndex(offset => offset >= after));
+    showMatch();
+    if (matches.length === 100000) {
+      found.textContent = 'Too many matches';
+      all.disabled = true;
+    }
+  }
+  function openSearch() {
+    const selected = input.value.slice(input.selectionStart, input.selectionEnd);
+    if (selected && selected.length < 256 && !selected.includes('\n')) query.value = selected;
+    search.hidden = false;
+    query.focus();
+    query.select();
+    findMatches(input.selectionStart);
+  }
+  function moveMatch(delta) {
+    if (!matches.length) return;
+    current = (current + delta + matches.length) % matches.length;
+    showMatch();
+  }
+  pane.querySelector('.show-find').onclick = openSearch;
+  query.oninput = () => findMatches();
+  previous.onclick = () => moveMatch(-1);
+  next.onclick = () => moveMatch(1);
+  close.onclick = () => { clearMatch(); search.hidden = true; input.focus(); };
+  one.onclick = () => {
+    const start = matches[current];
+    insert(start, start + query.value.length, replacement.value);
+    findMatches(start + replacement.value.length);
+    search.hidden = false;
+    replacement.focus();
+  };
+  all.onclick = () => {
+    const delta = replacement.value.length - query.value.length;
+    if (matches.length >= 100000 || input.value.length + matches.length * delta > 32 * 1024 * 1024) {
+      found.textContent = 'Too large';
+      return;
+    }
+    const result = input.value.replaceAll(query.value, () => replacement.value);
+    insert(0, input.value.length, result);
+    findMatches();
+    search.hidden = false;
+    replacement.focus();
+  };
+  search.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && event.target.matches('input') && !event.isComposing) {
+      event.preventDefault();
+      if (event.target === replacement) one.click();
+      else moveMatch(event.shiftKey ? -1 : 1);
+    }
+  });
+  pane.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    if ((event.ctrlKey || event.metaKey) && ['f', 'h'].includes(event.key.toLowerCase())) {
+      event.preventDefault();
+      openSearch();
+    } else if (event.key === 'Escape' && !search.hidden) close.click();
+  });
+
+  const status = pane.querySelector('.save-status');
+  const warning = pane.querySelector('.save-warning');
+  const label = document.createElement('div');
+  label.className = 'pane-heading preview-heading';
+  label.textContent = 'Live preview';
+  main.prepend(label);
+  const focus = document.createElement('button');
+  focus.textContent = 'Edit only';
+  focus.title = 'Focus on the source · Ctrl/⌘ + \\ cycles views';
+  split.before(focus);
+  const handle = document.createElement('div');
+  handle.className = 'pane-divider';
+  handle.tabIndex = 0;
+  handle.setAttribute('role', 'separator');
+  handle.setAttribute('aria-label', 'Resize panes');
+  handle.setAttribute('aria-valuemin', '30');
+  handle.setAttribute('aria-valuemax', '70');
+  handle.title = 'Drag or use arrow keys to resize. Double-click to reset.';
+  pane.after(handle);
+  const narrow = matchMedia('(max-width: 720px)');
+  let ratio = 50;
+  try { ratio = Number(localStorage.getItem('markdown-split')) || ratio; } catch {}
+  function resize(percent, persist = false) {
+    ratio = Math.min(70, Math.max(30, Math.round(percent)));
+    layout.style.setProperty('--source-share', `${ratio}%`);
+    handle.setAttribute('aria-valuenow', ratio);
+    handle.setAttribute('aria-orientation', narrow.matches ? 'horizontal' : 'vertical');
+    if (persist) {
+      try { localStorage.setItem('markdown-split', ratio); } catch {}
+    }
+  }
+  narrow.addEventListener('change', () => resize(ratio));
+  resize(ratio);
+  handle.onpointerdown = event => {
+    if (event.button === 0) handle.setPointerCapture(event.pointerId);
+  };
+  handle.onpointermove = event => {
+    if (!handle.hasPointerCapture(event.pointerId)) return;
+    const first = pane.getBoundingClientRect(), last = main.getBoundingClientRect();
+    resize(100 * (narrow.matches ? (event.clientY - first.top) / (last.bottom - first.top)
+                                 : (event.clientX - first.left) / (last.right - first.left)));
+  };
+  handle.onlostpointercapture = () => resize(ratio, true);
+  handle.ondblclick = () => resize(50, true);
+  handle.onkeydown = event => {
+    const value = {ArrowRight: ratio + 5, ArrowDown: ratio + 5, ArrowLeft: ratio - 5,
+                   ArrowUp: ratio - 5, Home: 30, End: 70, Enter: 50}[event.key];
+    if (value == null) return;
+    event.preventDefault();
+    resize(value, true);
+  };
+  let mode;
+  function setMode(nextMode) {
+    mode = nextMode;
+    app.classList.toggle('split-view', mode !== 'read');
+    app.classList.toggle('edit-only', mode === 'edit');
+    split.setAttribute('aria-pressed', String(mode === 'split'));
+    focus.setAttribute('aria-pressed', String(mode === 'edit'));
+    pane.hidden = mode === 'read';
+    label.hidden = handle.hidden = mode !== 'split';
+    if (mode === 'edit') input.focus({preventScroll: true});
+    window.dispatchEvent(new Event('resize'));
+  }
+  split.onclick = () => setMode(mode === 'split' ? 'read' : 'split');
+  focus.onclick = () => setMode(mode === 'edit' ? 'split' : 'edit');
+  window.addEventListener('keydown', event => {
+    if ((event.ctrlKey || event.metaKey) && event.code === 'Backslash') {
+      event.preventDefault();
+      setMode({split: 'edit', edit: 'read', read: 'split'}[mode]);
+    }
+  });
+  setMode('split');
+
+  const article = main.querySelector('article');
+  // Reparse and sanitize the complete document (including references) every
+  // time. Only replace simple prose in place; changing anything that needs
+  // renderer decorations, or interrupting a render, uses the original path.
+  let snapshot = null;
+  const proseTags = new Set(['P', 'EM', 'STRONG', 'S', 'BR', 'UL', 'OL', 'LI', 'BLOCKQUOTE']);
+  function plainBlock(node) {
+    return node.nodeType === Node.ELEMENT_NODE &&
+      [node, ...node.querySelectorAll('*')].every(el => proseTags.has(el.tagName) && !el.attributes.length);
+  }
+  config.updateProse = (sanitized, context) => {
+    const previous = snapshot;
+    snapshot = null;
+    if (sanitized.length > 500000 || !sanitized.trim()) return false;
+    const template = document.createElement('template');
+    template.innerHTML = sanitized;
+    const nodes = Array.from(template.content.childNodes);
+    const theme = document.documentElement.dataset.theme;
+    const visuals = JSON.stringify([context.math, context.specials]);
+    snapshot = {nodes, theme, visuals, ready: false};
+    if (!previous?.ready || previous.theme !== theme || previous.visuals !== visuals ||
+        previous.nodes.length !== nodes.length || article.childNodes.length !== nodes.length) return false;
+    const changes = [];
+    for (const [index, node] of nodes.entries()) {
+      const old = previous.nodes[index];
+      if (node.isEqualNode(old)) continue;
+      const live = article.childNodes[index];
+      if (!plainBlock(old) || !plainBlock(node) || !live.isEqualNode(old)) return false;
+      changes.push([live, node]);
+    }
+    if (!changes.length) return false;
+    for (const [live, node] of changes) live.replaceWith(node.cloneNode(true));
+    return true;
+  };
+  window.addEventListener('md:rendered', event => {
+    if (snapshot && event.detail.revision === config.previewRevision) snapshot.ready = true;
+  });
+
+  const sync = document.createElement('button');
+  sync.textContent = 'Sync scroll';
+  sync.title = 'Link source and preview scrolling';
+  sync.setAttribute('aria-pressed', 'true');
+  label.append(sync);
+  sync.onclick = () => sync.setAttribute('aria-pressed', String(sync.getAttribute('aria-pressed') !== 'true'));
+  const outline = document.createElement('dialog');
+  outline.setAttribute('aria-label', 'Document outline');
+  outline.className = 'outline-dialog';
+  outline.innerHTML = `<div><input class="outline-search" aria-label="Filter headings" type="search"
+    placeholder="Jump to a heading…"><button aria-label="Close outline">×</button></div>
+    <div class="outline-results"></div>`;
+  app.append(outline);
+  const filter = outline.querySelector('input');
+  const list = outline.querySelector('.outline-results');
+  function headings() {
+    return Array.from(article.querySelectorAll('h1,h2,h3,h4,h5,h6'));
+  }
+  function sourceTop(index) {
+    const row = mirror.children[index];
+    return row ? row.offsetTop - 16 : index / lines.length * input.scrollHeight;
+  }
+  function previewTop(heading) {
+    return heading.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop
+           - label.offsetHeight - 12;
+  }
+  // Remember the destination of each programmatic scroll. Ignore its echo
+  // without dropping the next real wheel/keyboard movement from either side.
+  const expectedScroll = new WeakMap();
+  function moveTo(el, top) {
+    el.scrollTop = top;
+    expectedScroll.set(el, el.scrollTop);
+  }
+  function jump(heading) {
+    const index = Number(heading.dataset.sourceRow);
+    outline.close();
+    const offset = lineStart(index);
+    if (offset != null) {
+      input.focus({preventScroll: true});
+      input.setSelectionRange(offset, offset);
+      moveTo(input, lines.length ? sourceTop(index) : plainTop(offset) - 16);
+      updateCursor();
+    }
+    if (mode !== 'edit') moveTo(main, previewTop(heading));
+  }
+  function filterOutline() {
+    list.replaceChildren();
+    const needle = filter.value.trim().toLowerCase();
+    for (const heading of headings()) {
+      const text = heading.textContent.replace(/#$/, '').trim();
+      if (!text.toLowerCase().includes(needle)) continue;
+      const item = document.createElement('button');
+      item.textContent = text || 'Untitled';
+      item.style.paddingLeft = `${Number(heading.tagName[1]) * 12}px`;
+      item.onclick = () => jump(heading);
+      list.append(item);
+    }
+    if (!list.childElementCount) list.textContent = 'No matching headings';
+  }
+  outline.querySelector('button').onclick = () => outline.close();
+  pane.querySelector('.show-outline').onclick = () => {
+    preview();
+    filter.value = '';
+    filterOutline();
+    outline.showModal();
+    filter.focus();
+  };
+  filter.oninput = filterOutline;
+  filter.onkeydown = event => {
+    if (event.isComposing || !['Enter', 'ArrowDown'].includes(event.key)) return;
+    event.preventDefault();
+    if (event.key === 'Enter') list.firstElementChild?.click();
+    else list.firstElementChild?.focus();
+  };
+
+  let anchors;
+  function resetAnchors() { anchors = null; }
+  const sizes = new ResizeObserver(resetAnchors);
+  for (const el of [article, mirror, input, main]) sizes.observe(el);
+  window.addEventListener('md:rendered', () => {
+    resetAnchors();
+    if (outline.open) filterOutline();
+  });
+  function scrollAnchors() {
+    const endX = input.scrollHeight - input.clientHeight, endY = main.scrollHeight - main.clientHeight;
+    const points = [[0, 0]];
+    for (const heading of headings()) {
+      const row = Number(heading.dataset.sourceRow);
+      if (!Number.isInteger(row) || !row || starts[row] == null) continue;
+      const x = sourceTop(row), y = previewTop(heading);
+      const [lastX, lastY] = points[points.length - 1];
+      if (x > lastX && y > lastY && x < endX && y < endY) points.push([x, y]);
+    }
+    points.push([endX, endY]);
+    return points;
+  }
+  function follow(event) {
+    const from = event.currentTarget;
+    if (mode !== 'split' || sync.getAttribute('aria-pressed') !== 'true') return;
+    const y = from.scrollTop;
+    if (expectedScroll.get(from) === y) return;
+    expectedScroll.delete(from);
+    const i = from === input ? 0 : 1, j = 1 - i;
+    const points = anchors ||= scrollAnchors();
+    for (let k = 1; k < points.length; k++) {
+      const a = points[k - 1], b = points[k];
+      if (y > b[i] || a[i] === b[i]) continue;
+      moveTo(i ? input : main, a[j] + (y - a[i]) / (b[i] - a[i]) * (b[j] - a[j]));
+      break;
+    }
+  }
+  for (const el of [input, main]) el.addEventListener('scroll', follow, {passive: true});
+
+  let revision = null, generation = 0, dirty = false, saving = false;
+  let previewTimer, saveTimer, conflict = false, refreshPending = false;
+  const saveButton = pane.querySelector('.save-now');
+  saveButton.onclick = requestSave;
+  if (!config.autosave) saveButton.title += ' · Autosave off';
+  let queued = null;
+  function preview() {
+    clearTimeout(previewTimer);
+    config.text = input.value;
+    config.previewRevision = generation;
+    window.mdReader.reload();
+  }
+  function warn(message) {
+    setMode('split');
+    warning.querySelector('span').textContent = message;
+    compare.hidden = !conflict;
+    download.hidden = !dirty;
+    warning.hidden = false;
+    status.textContent = dirty ? 'Not saved' : 'Read error';
+  }
+  async function refresh() {
+    if (dirty || saving) {
+      refreshPending = true;
+      return;
+    }
+    refreshPending = false;
+    const request = ++generation;
+    try {
+      const response = await fetch(config.contentUrl, {cache: 'no-store'});
+      if (!response.ok) throw new Error();
+      const document = await response.json();
+      if (request !== generation) return;
+      warning.hidden = true;
+      if (revision !== document.revision) {
+        const start = input.selectionStart, end = input.selectionEnd, top = input.scrollTop;
+        revision = document.revision;
+        input.value = document.text;
+        input.disabled = false;
+        input.setSelectionRange(start, end);
+        input.scrollTop = top;
+        updateSource();
+        preview();
+      }
+      status.textContent = 'Saved';
+    } catch {
+      if (request === generation) warn('Could not read the file. Check the server and reload.');
+    }
+  }
+  function requestSave() {
+    if (!dirty || conflict) return;
+    clearTimeout(saveTimer);
+    preview();
+    // Explicit saves capture only the submitted version. Later typing must
+    // stay unsaved in manual mode even while an earlier PUT is in flight.
+    const draft = {text: input.value, generation};
+    if (saving) queued = draft;
+    else save(draft);
+  }
+  async function save(draft) {
+    const sent = draft.generation;
+    saving = true;
+    status.textContent = 'Saving…';
+    try {
+      const response = await fetch(config.contentUrl, {
+        method: 'PUT', body: draft.text,
+        headers: {'Content-Type': 'text/plain; charset=utf-8', 'If-Match': `"${revision}"`}
+      });
+      if (response.status === 409) {
+        conflict = true;
+        clearTimeout(saveTimer);
+        warn('File changed on disk. Saving paused. Download your draft before reloading.');
+        return;
+      }
+      if (!response.ok) {
+        const reason = (await response.text()).trim();
+        throw new Error(reason || `Save failed (HTTP ${response.status}).`);
+      }
+      revision = (await response.json()).revision;
+      warning.hidden = true;
+      dirty = generation !== sent;
+      status.textContent = dirty ? 'Unsaved' : 'Saved';
+    } catch (error) {
+      clearTimeout(saveTimer);
+      warn(`${error.message || 'Could not save.'} Retry with Ctrl/⌘ S.`);
+    } finally {
+      saving = false;
+      const next = queued;
+      queued = null;
+      if (refreshPending && !dirty) refresh();
+      // Input owns the debounce deadline. Only drain drafts already
+      // submitted by Ctrl+S, the Save button or an expired timer.
+      if (dirty && warning.hidden && !conflict && next && next.generation !== sent) save(next);
+    }
+  }
+  input.addEventListener('input', () => {
+    generation++;
+    dirty = true;
+    status.textContent = conflict ? 'Not saved' : 'Unsaved';
+    clearTimeout(previewTimer);
+    clearTimeout(saveTimer);
+    previewTimer = setTimeout(preview, 100);
+    if (config.autosave && !conflict) saveTimer = setTimeout(requestSave, 600);
+    updateSource();
+  });
+  window.addEventListener('keydown', event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      requestSave();
+    }
+  });
+  window.addEventListener('beforeunload', event => {
+    if (dirty) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+  });
+  const compare = warning.querySelector('.compare');
+  const download = warning.querySelector('.download');
+  download.onclick = () => {
+    const url = URL.createObjectURL(new Blob([input.value], {type: 'text/markdown;charset=utf-8'}));
+    const link = document.createElement('a');
+    link.download = config.fileName.replace(/\.[^.]+$/, '') + '.draft.md';
+    link.href = url;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  };
+  compare.onclick = async () => {
+    compare.disabled = true;
+    try {
+      const response = await fetch(config.contentUrl, {cache: 'no-store'});
+      if (!response.ok) throw new Error();
+      const disk = await response.json();
+      const dialog = document.createElement('dialog');
+      dialog.className = 'comparison';
+      dialog.setAttribute('aria-label', 'Compare versions');
+      dialog.innerHTML = `<div><b>Unsaved draft</b><pre tabindex="0"></pre></div>
+        <div><b>On disk</b><pre tabindex="0"></pre></div><button>Keep editing</button>`;
+      const [left, right] = dialog.querySelectorAll('pre');
+      left.textContent = input.value;
+      right.textContent = disk.text;
+      dialog.querySelector('button').onclick = () => dialog.close();
+      dialog.onclose = () => dialog.remove();
+      app.append(dialog);
+      dialog.showModal();
+    } catch {
+      warn('Cannot read the disk version. Download your draft before reloading.');
+    } finally {
+      compare.disabled = false;
+    }
+  };
+  warning.querySelector('.reload').onclick = () => {
+    if (saving || (dirty && !confirm('Discard your unsaved draft and reload from disk?'))) return;
+    dirty = false;
+    location.reload();
+  };
+  if (config.watchUrl) {
+    const events = new EventSource(config.watchUrl);
+    events.onopen = events.onmessage = refresh;
+  }
+  refresh();
+})();
+"""
+
+EDITOR_CSS = """
+.document-dialog { width: min(480px, 92vw); background: var(--paper); color: var(--text); border-radius: 14px; border: 1px solid var(--line); padding: 24px; box-shadow: var(--shadow); }
+.document-dialog::backdrop { background: #15243b66; }
+.document-dialog h2 { font-size: 19px; margin: 0 0 12px; }
+.document-dialog p { font-size: 14px; line-height: 1.55; color: var(--muted); }
+.document-dialog button { margin: 4px 6px 4px 0; }
+.document-dialog button:first-of-type { background: var(--accent); color: var(--paper); }
+.reader-actions { min-width: 0; flex-shrink: 1; overflow-x: auto; }
+.reader-actions > * { flex-shrink: 0; }
+@media print { .document-dialog, .reader-only { display: none !important; } }
+.file-browser { width: min(600px, 94vw); }
+.file-browser > button:first-child { float: right; margin: 0; }
+.file-browser input { width: 100%; font: inherit; padding: 11px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 7px; }
+.file-results { max-height: 52vh; overflow: auto; }
+.file-results a { display: block; color: var(--text); padding: 10px; font-size: 14px; border-bottom: 1px solid var(--line); text-decoration: none; overflow-wrap: anywhere; }
+.file-results a:hover, .file-results a:focus-visible { background: var(--soft); }
+.file-results span { display: block; margin-top: 4px; font-size: 13px; color: var(--muted); }
+.file-results a[aria-current] { color: var(--accent); }
+.image-status { background: var(--accent-soft); color: var(--text); font-size: 12px; padding: 7px 12px; }
+.task-progress:not([hidden]) { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--soft); font-size: 12px; color: var(--muted); }
+.task-progress strong { color: var(--accent); }
+.showing-source .task-progress { display: none; }
+.task-progress button, .markdown-body .table-tools button { padding: 4px 8px; font-size: 12px; }
+.markdown-body .table-tools { margin: 0 0 8px; padding: 6px 10px; font-size: 12px; }
+.markdown-body .table-tools summary { color: var(--muted); }
+.table-tools input, .table-tools select { color: var(--text); background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 5px; max-width: 100%; }
+.table-tools > :not(summary) { margin: 4px 6px 4px 0; }
+.markdown-body tr[hidden] { display:none; }
+@media print { .task-progress:not([hidden]) { display: none; } }
+.reader-logo { font-size: 22px; letter-spacing: -1.5px; }
+@media (max-width: 720px) { .reader-logo { display: none; } }
+@media screen {
+  .split-view { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+  .split-view .reader-toolbar { flex: none; }
+  .split-view .reader-layout {
+    width: 100%; max-width: none; padding: 16px; gap: 0;
+    flex: 1; min-height: 0; display: grid; align-items: stretch;
+    grid-template: minmax(0,1fr) / calc(var(--source-share) - 8px) 16px minmax(0,1fr);
+  }
+  .pane-divider { position: relative; touch-action: none; cursor: col-resize; user-select: none; }
+  .pane-divider::before { content: ''; position: absolute; top: 50%; left: 50%; border-radius: 8px;
+    background: var(--faint); width: 4px; height: 38px; transform: translate(-50%, -50%); }
+  .pane-divider:hover::before, .pane-divider:focus::before { background: var(--accent); }
+  .edit-only .reader-main { display: none; }
+  .split-view.edit-only .reader-layout { max-width: 1100px; grid-template: minmax(0,1fr) / minmax(0,1fr); }
+  .split-view .reader-main, .editor-pane { min-width: 0; }
+  @media (max-width: 840px) {
+    .reader-actions { gap: 4px; }
+    .reader-actions button, .reader-actions select.theme-select { padding-inline: 7px; }
+    .reader-logo { display: none; }
+  }
+  @media (max-width: 580px) {
+    .reader-actions { overflow-x: auto; scrollbar-width: thin; }
+    .reader-actions button { white-space: nowrap; }
+  }
+  .split-view .reader-sidebar, .split-view .contents-button { display: none; }
+  .editor-pane {
+    display: flex; flex-direction: column; background: var(--paper); min-height: 0;
+    border-radius: 11px; overflow: hidden; border: 1px solid var(--line); box-shadow: var(--shadow);
+  }
+  .editor-pane:focus-within { border-color: var(--accent); }
+  .pane-heading {
+    flex: none; display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 20px; font-size: 12px; font-weight: 600; background: var(--soft);
+    border-bottom: 1px solid var(--line); color: var(--text);
+  }
+  .save-info { display: flex; gap: 10px; align-items: center; }
+  .save-now { padding: 2px 10px; color: var(--accent); }
+  .pane-heading { gap: 8px; min-height: 42px; padding-block: 7px; }
+  .pane-heading button { padding: 2px 8px; font-size: 11px; }
+  .save-info { margin-left: auto; }
+  .outline-dialog { width: min(460px, 91vw); padding: 14px; border-radius: 12px; border: 1px solid var(--line);
+    background: var(--paper); color: var(--text); box-shadow: var(--shadow); }
+  .outline-dialog::backdrop { background: #13223755; }
+  .outline-dialog > div:first-child { display: flex; gap: 8px; }
+  .outline-results { max-height: 55vh; overflow: auto; margin-top: 10px; }
+  .outline-results button { display: block; width: 100%; border: 0; text-align: left; padding: 8px;
+    font-size: 14px; overflow-wrap: anywhere; }
+  .outline-results button:focus-visible { outline-offset: -2px; }
+  .save-status { font-weight: 500; font-size: 12px; color: var(--accent); }
+  .save-warning { background: var(--accent-soft); padding: 8px 16px; font-size: 13px; }
+  .save-warning span { display: block; margin-bottom: 5px; }
+  .save-warning button { margin: 2px 4px 2px 0; padding: 3px 7px; }
+  .save-warning { max-height: 50%; overflow-y: auto; flex: none; }
+  .comparison[open] { width: min(1100px, 94vw); height: min(720px, 84dvh); color: var(--text);
+    background: var(--paper); border: 1px solid var(--line); border-radius: 12px; gap: 16px;
+    display: grid; grid-template: minmax(0,1fr) auto / repeat(2,minmax(0,1fr)); }
+  .comparison::backdrop { background: #13223766; }
+  .comparison div { display: flex; flex-direction: column; min-height: 0; }
+  .comparison pre { overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+    background: var(--soft); padding: 14px; font: 14px/1.6 var(--mono); flex: 1; margin: 8px 0 0; }
+  .comparison button { grid-column: 1/-1; justify-self: end; }
+  @media (max-width: 720px) {
+    .comparison[open] { grid-template: repeat(2,minmax(0,1fr)) auto / minmax(0,1fr); }
+  }
+  .edit-tools { display: flex; align-items: center; gap: 2px; padding: 5px 9px; overflow-x: auto;
+    border-bottom: 1px solid var(--line); flex: none; scrollbar-width: thin; }
+  .edit-tools button { flex: none; padding: 3px 7px; border-color: transparent; min-width: 26px; }
+  .edit-tools b, .edit-tools i { font: 700 15px/1 Georgia, serif; }
+  .edit-tools i { font-style: italic; }
+  .show-find { margin-left: auto; color: var(--accent); }
+  .find-bar { border-bottom: 1px solid var(--line); padding: 4px 10px; background: var(--soft); }
+  .find-bar > div { display: flex; gap: 5px; align-items: center; margin: 4px 0; }
+  .find-bar button { padding: 3px 8px; white-space: nowrap; }
+  .find-bar button:disabled { cursor: default; opacity: .5; }
+  .find-status { font-size: 11px; white-space: nowrap; color: var(--muted); }
+  .find-bar input, .outline-search {
+    flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px;
+    color: var(--text); background: var(--paper); font: 13px var(--sans); outline-color: var(--accent);
+  }
+  .source-surface { flex: 1; min-height: 0; position: relative; overflow: hidden; }
+  .source-mirror, #markdown-editor {
+    position: absolute; inset: 0; width: 100%; height: 100%; padding: 18px 18px 18px 56px;
+    border: 0; margin: 0; resize: none; background: transparent; white-space: pre-wrap;
+    overflow-wrap: break-word; word-break: normal; tab-size: 4; text-align: left;
+    font: 14px/23px var(--mono); font-variant-ligatures: none; letter-spacing: 0;
+  }
+  #markdown-editor { caret-color: var(--text); color: var(--text); outline: none; overflow: auto; }
+  .source-mirror { pointer-events: none; user-select: none; height: auto; bottom: auto; }
+  .highlighted #markdown-editor { color: transparent; }
+  .highlighted #markdown-editor::selection { color: transparent; background: rgb(83 152 245 / 32%); }
+  .source-surface:not(.highlighted) #markdown-editor,
+  .source-surface:not(.highlighted) .source-mirror { padding-left: 18px; }
+  .source-surface:not(.highlighted) .source-mirror { visibility: hidden; z-index: 1; }
+  .source-line { position: relative; min-height: 23px; }
+  .source-line::before {
+    content: attr(data-number); position: absolute; right: calc(100% + 15px); color: var(--muted);
+    font-size: 11px; font-variant-numeric: tabular-nums;
+  }
+  .source-heading, .source-strong { color: var(--accent); }
+  .source-list::first-letter, .source-link { color: #097363; }
+  .source-quote { color: var(--muted); }
+  .source-mirror mark { visibility: visible; background: #ffd97a; color: #291b00; border-radius: 2px; }
+  .source-strike { text-decoration: line-through; }
+  .source-code { color: #8b42a0; }
+  :root[data-theme="dark"] .source-code { color: #d6a2f7; }
+  :root[data-theme="dark"] .source-list::first-letter, :root[data-theme="dark"] .source-link { color: #70d8c4; }
+  .editor-stats {
+    display: flex; align-items: center; gap: 14px; padding: 7px 14px; font-size: 11px;
+    border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; color: var(--muted);
+  }
+  .save-mode { margin-left: auto; color: var(--accent); }
+  @media (forced-colors: active) {
+    .highlighted .source-mirror { visibility: hidden; z-index: 1; }
+    .source-mirror mark { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+    .highlighted #markdown-editor { color: CanvasText; }
+  }
+  .split-view .reader-main { overflow: auto; scroll-padding-top: 48px; min-height: 0; }
+  .preview-heading { position: sticky; top: 0; z-index: 5; }
+  .split-view .markdown-body { padding: 24px 30px 48px; }
+  @media (max-width: 720px) {
+    .split-view .reader-layout { grid-template: calc(var(--source-share) - 8px) 16px minmax(0,1fr) / minmax(0,1fr); padding: 8px; }
+    .pane-divider { cursor: row-resize; }
+    .pane-divider::before { width: 38px; height: 4px; }
+    .pane-heading { padding: 6px 13px; }
+    .split-view .markdown-body { padding: 15px; font-size: 16px; }
+    .source-mirror, #markdown-editor { padding: 10px 12px 10px 46px; font-size: 16px; }
+    .editor-stats { gap: 9px; padding: 4px 10px; }
+  }
+}
+@media print { .editor-pane, .preview-heading, .pane-divider { display: none; } }
+"""
 
 
 def js_json(value):
@@ -198,6 +1958,13 @@ def page_html(server, name):
         "theme": server.theme,
         "offline": server.offline,
     }
+    if server.browse:
+        config.update(filesUrl=prefix + '/api/files', currentFile=name)
+    editor = ""
+    if server.edit and name == server.store.initial and name not in server.store.virtual:
+        # Let the editor coordinate file events with pending edits and saves.
+        config.update(text="", watchUrl=config["eventUrl"], eventUrl=None, autosave=server.autosave)
+        editor = '<script defer src="' + asset_base + 'editor.js"></script>'
     mathjax_config = {
         "loader": {"paths": {"mathjax": asset_base + "mathjax"}, "load": ["ui/safe"]},
         "startup": {"typeset": False},
@@ -219,13 +1986,14 @@ def page_html(server, name):
     return ("<!doctype html><html lang=\"en\"><head>"
             "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
             "<meta name=\"referrer\" content=\"no-referrer\">"
-            '<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22%3E%3Crect width=%2264%22 height=%2264%22 rx=%2214%22 fill=%22%23256b61%22/%3E%3Ctext x=%2211%22 y=%2243%22 font-size=%2232%22 font-family=%22monospace%22 fill=%22white%22%3Emd%3C/text%3E%3C/svg%3E">'
+            '<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22%3E%3Crect width=%2264%22 height=%2264%22 rx=%2214%22 fill=%22%23256b61%22/%3E%3Ctext x=%2211%22 y=%2243%22 font-size=%2232%22 font-family=%22monospace%22 fill=%22white%22%3EM%E2%86%93%3C/text%3E%3C/svg%3E">'
             '<base href="' + html.escape(base) + '">'
-            '<title>' + title + ' · md</title>'
+            '<title>' + title + ' · markdown</title>'
             '<link rel="stylesheet" href="' + asset_base + 'app.css">'
             '<script nonce="' + nonce + '">window.MD_CONFIG=' + js_json(config) + ';window.MathJax=' + js_json(mathjax_config) + ';</script>'
             '<script defer src="' + asset_base + 'mathjax/tex-svg-full.js"></script>'
-            '<script defer src="' + asset_base + 'app.js"></script>'
+            '<script defer src="' + asset_base + 'app.js"></script>' + editor +
+            '<script defer src="' + asset_base + 'tools.js"></script>'
             '</head><body><div id="app"><p style="padding:2rem;font:16px system-ui">Opening Markdown…</p></div>'
             '<noscript>This reader needs JavaScript to render diagrams and mathematics.</noscript>'
             '</body></html>').encode("utf-8")
@@ -243,6 +2011,10 @@ class MarkdownServer(ThreadingHTTPServer):
         self.prefix = "/" + self.token
         self.nonce = secrets.token_urlsafe(24)
         self.theme = args.theme
+        self.browse = args.browse
+        self.search_lock = threading.Lock()
+        self.edit = args.edit
+        self.autosave = args.edit and not args.no_autosave
         self.watch = not args.no_watch
         self.offline = args.offline
         self.stopping = threading.Event()
@@ -264,7 +2036,7 @@ class MarkdownServer(ThreadingHTTPServer):
 
 
 class MarkdownHandler(BaseHTTPRequestHandler):
-    server_version = "md/" + VERSION
+    server_version = "markdown/" + VERSION
     sys_version = ""
 
     def log_message(self, format, *args):
@@ -291,14 +2063,13 @@ class MarkdownHandler(BaseHTTPRequestHandler):
     def fail(self, status, message):
         self.send_bytes(status, (message + "\n").encode("utf-8"))
 
-    def do_HEAD(self):
-        self.do_GET()
-
-    def do_GET(self):
+    def handle_request(self):
         try:
             self.dispatch()
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
+        except EditConflict:
+            self.fail(409, "File changed on disk. Your draft was not saved.")
         except (FileNotFoundError, PermissionError, IsADirectoryError):
             self.fail(404, "File not found inside the document root.")
         except (ValueError, UnicodeError) as exc:
@@ -306,7 +2077,10 @@ class MarkdownHandler(BaseHTTPRequestHandler):
         except KeyError:
             self.fail(404, "Resource not found.")
         except OSError:
-            self.fail(500, "Could not read this local file.")
+            self.fail(500, "Could not access this local file.")
+
+    # Apply the same host, session and error checks to every supported method.
+    do_GET = do_HEAD = do_PUT = handle_request
 
     def dispatch(self):
         port = self.server.server_port
@@ -322,6 +2096,8 @@ class MarkdownHandler(BaseHTTPRequestHandler):
         if not url.path.startswith(prefix + "/"):
             return self.fail(404, "Reader session not found.")
         route = url.path[len(prefix):]
+        if self.command == "PUT":
+            return self.save(route, url.query)
         if route == "/":
             location = prefix + "/files/" + urllib.parse.quote(self.server.store.initial, safe="/")
             return self.send_bytes(302, b"", extra={"Location": location})
@@ -334,6 +2110,15 @@ class MarkdownHandler(BaseHTTPRequestHandler):
             if name.endswith(".js"):
                 mime = "text/javascript; charset=utf-8"
             return self.send_bytes(200, content, mime)
+        if route == '/api/files' and self.server.browse:
+            query = urllib.parse.parse_qs(url.query, max_num_fields=4)
+            term = query.get('q', [''])[0]
+            offset = max(0, int(query.get('offset', ['0'])[0]))
+            store = self.server.store
+            with self.server.search_lock:
+                files, incomplete = store.search(term)
+            result = dict(files=files[offset:offset+150], count=len(files), incomplete=incomplete)
+            return self.send_bytes(200, json.dumps(result).encode('ascii'), 'application/json')
         if route in {"/api/document", "/api/events"}:
             query = urllib.parse.parse_qs(url.query)
             name = query.get("path", [self.server.store.initial])[0]
@@ -350,6 +2135,39 @@ class MarkdownHandler(BaseHTTPRequestHandler):
                 return self.send_bytes(200, page_html(self.server, name), "text/html; charset=utf-8")
             return self.local_file(name)
         return self.fail(404, "Resource not found.")
+
+    def save(self, route, query):
+        store = self.server.store
+        if not self.server.edit or store.virtual or route != "/api/document":
+            return self.fail(403, "Editing is not enabled here.")
+        if urllib.parse.parse_qs(query, keep_blank_values=True) != {"path": [store.initial]}:
+            return self.fail(403, "Only the opened file can be edited.")
+        if self.headers.get("Origin") != "http://" + self.headers["Host"]:
+            return self.fail(403, "Invalid editor origin.")
+        if ("Content-Type" not in self.headers or self.headers.get_content_type() != "text/plain"
+                or self.headers.get("Transfer-Encoding")):
+            return self.fail(415, "Expected plain text.")
+        match = re.fullmatch(r'"([0-9a-f]{64})"', self.headers.get("If-Match", ""))
+        if not match:
+            return self.fail(428, "Expected an original document revision.")
+        size = self.headers.get("Content-Length", "")
+        if not re.fullmatch(r"[0-9]{1,10}", size):
+            return self.fail(411, "Expected a content length.")
+        if int(size) > MAX_DOCUMENT_BYTES:
+            return self.fail(413, "Document exceeds the 32 MiB limit.")
+        self.connection.settimeout(15)
+        body = self.rfile.read(int(size))
+        if len(body) != int(size):
+            return self.fail(400, "Incomplete document.")
+        try:
+            revision = store.save(body.decode("utf-8"), match[1])
+        except EditLocked:
+            return self.fail(423, "The document directory is locked. Wait for the other writer to finish.")
+        except PermissionError:
+            return self.fail(403, "Cannot save. Check ownership, file and directory permissions, "
+                                  "security labels, and filesystem support for locks and ACLs.")
+        data = json.dumps({"revision": revision}).encode("ascii")
+        self.send_bytes(200, data, "application/json")
 
     def events(self, name):
         # Validate access even before a client subscribes to changes.
@@ -386,7 +2204,7 @@ class MarkdownHandler(BaseHTTPRequestHandler):
         if suffix not in MEDIA_SUFFIXES:
             mime = "application/octet-stream"
             headers["Content-Disposition"] = "attachment; filename*=UTF-8''" + urllib.parse.quote(path.name, safe="")
-        with open_regular(path) as handle:
+        with self.server.store.open_resource(path) as handle:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return self.fail(404, "Resource is not a regular file.")
@@ -447,10 +2265,15 @@ def run_ui(bundle, store, args):
         url = "http://127.0.0.1:%s%s/files/%s" % (
             server.server_port, server.prefix, urllib.parse.quote(store.initial, safe="/")
         )
-        print("md — " + safe_terminal(Path(store.initial).name), flush=True)
+        if getattr(args, 'directory', False):
+            url += '?files=1'
+        print("markdown — " + safe_terminal(Path(store.initial).name), flush=True)
         print(url, flush=True)
+        if server.edit:
+            mode = "autosave on" if server.autosave else "manual save (Ctrl+S)"
+            print("Split editor: " + mode, flush=True)
         print("Press Ctrl+C to stop the reader." + (" Live reload is on." if server.watch and store.initial not in store.virtual else ""), flush=True)
-        thread = threading.Thread(target=server.serve_forever, name="md-http", daemon=True)
+        thread = threading.Thread(target=server.serve_forever, name="markdown-http", daemon=True)
         thread.start()
         if not args.no_open:
             def launch():
@@ -459,7 +2282,7 @@ def run_ui(bundle, store, args):
                         print("Open the address above in your browser.", file=sys.stderr, flush=True)
                 except OSError:
                     print("Open the address above in your browser.", file=sys.stderr, flush=True)
-            threading.Thread(target=launch, name="md-browser", daemon=True).start()
+            threading.Thread(target=launch, name="markdown-browser", daemon=True).start()
         try:
             while thread.is_alive():
                 thread.join(timeout=0.5)
@@ -472,28 +2295,399 @@ def run_ui(bundle, store, args):
     return 0
 
 
+@contextmanager
+def export_staging(parent):
+    # A writer in the output directory can rename the staging directory but
+    # cannot replace its contents. Never reopen it by name to link or unlink.
+    name = '.markdown-export-' + secrets.token_hex(16)
+    os.mkdir(name, 0o700, dir_fd=parent)
+    created = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if not stat.S_ISDIR(created.st_mode) or created.st_uid != os.geteuid() or created.st_mode & 0o077:
+        raise PermissionError('cannot create a private export directory')
+    try:
+        if created.st_mode & 0o700 != 0o700:  # A restrictive umask can remove owner permissions.
+            raise PermissionError('cannot use the private export directory')
+        stage = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            opened = os.fstat(stage)
+            if not os.path.samestat(created, opened):
+                raise ValueError('export staging directory changed')
+            if opened.st_uid != os.geteuid() or opened.st_mode & 0o777 != 0o700:
+                raise PermissionError('export staging directory is no longer private')
+            yield stage
+        finally:
+            os.close(stage)
+    finally:
+        try:
+            if os.path.samestat(created, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                os.rmdir(name, dir_fd=parent)
+        except FileNotFoundError:
+            pass  # A moved directory is not ours to locate or remove.
+
+
+def publish_export(destination, data, *, parent_fd=None):
+    """Link a completely written, private file into place without replacing anything."""
+    def check_parent():
+        if not os.path.samestat(info, destination.parent.stat()):
+            raise ValueError('output directory changed during export')
+
+    def write(handle):
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+        check_parent()
+
+    parent = os.dup(parent_fd) if parent_fd is not None else os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        info = os.fstat(parent)
+        check_parent()
+        # In a shared non-sticky directory even an identity check followed by
+        # rmdir can remove a different directory. Leave no name to race there.
+        if info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+            if not hasattr(os, 'O_TMPFILE') or not os.path.isdir('/proc/self/fd'):
+                raise ValueError('cannot stage safely here; choose a private output directory')
+            fd = os.open('.', os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=parent)
+            with os.fdopen(fd, 'wb') as handle:
+                write(handle)
+                os.link(f'/proc/self/fd/{fd}', destination.name, dst_dir_fd=parent, follow_symlinks=True)
+            return
+        with export_staging(parent) as stage:
+            fd = os.open('output', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=stage)
+            with os.fdopen(fd, 'wb') as handle:
+                created = os.fstat(fd)
+                try:
+                    write(handle)
+                    if not os.path.samestat(created, os.stat('output', dir_fd=stage, follow_symlinks=False)):
+                        raise ValueError('temporary file changed during export')
+                    os.link('output', destination.name, src_dir_fd=stage, dst_dir_fd=parent, follow_symlinks=False)
+                finally:
+                    if os.path.samestat(created, os.stat('output', dir_fd=stage, follow_symlinks=False)):
+                        os.unlink('output', dir_fd=stage)
+    finally:
+        os.close(parent)
+
+
+@contextmanager
+def chrome_session(profile):
+    """Use Chromium's private DevTools pipe, never an open debugging port."""
+    import signal
+    candidates = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge',
+                  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']
+    browser = next((shutil.which(name) for name in candidates if shutil.which(name)), None)
+    if not browser or not hasattr(os, 'posix_spawn'):
+        raise ValueError('CLI export requires Chrome or Chromium on POSIX. Alternatively use Export in -ui.')
+    options = [browser, '--headless', '--remote-debugging-pipe', '--user-data-dir=' + profile,
+               '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+               '--disable-sync', '--disable-extensions', '--disable-component-update',
+               '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', 'about:blank']
+    parent, child = socket.socketpair()
+    with parent, child:
+        actions = [(os.POSIX_SPAWN_DUP2, child.fileno(), n) for n in (3, 4)]
+        actions += [(os.POSIX_SPAWN_OPEN, n, os.devnull, os.O_RDWR, 0) for n in (0, 1, 2)]
+        pid = os.posix_spawn(browser, options, os.environ, file_actions=actions, setpgroup=0)
+        child.close()
+        deadline = time.monotonic() + 55
+        buf = bytearray()
+        seq = 0
+
+        def command(method, session=None, **params):
+            nonlocal seq
+            seq += 1
+            message = dict(id=seq, method=method, params=params)
+            if session:
+                message['sessionId'] = session
+            parent.settimeout(max(.01, deadline - time.monotonic()))
+            parent.sendall(json.dumps(message).encode('ascii') + b'\0')
+            scanned = 0
+            while True:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                pos = buf.find(0, scanned)
+                if pos == -1:
+                    if len(buf) > 192 * 1024 * 1024:
+                        raise ValueError('export exceeds the browser transfer limit')
+                    parent.settimeout(max(.01, deadline - time.monotonic()))
+                    chunk = parent.recv(262144)
+                    if not chunk:
+                        raise ConnectionError
+                    scanned = len(buf)
+                    buf.extend(chunk)
+                    continue
+                reply = json.loads(buf[:pos])
+                del buf[:pos+1]
+                scanned = 0
+                if reply.get('id') == seq:
+                    if 'error' in reply:
+                        raise ValueError('browser failed during ' + method)
+                    return reply['result']
+        try:
+            yield command
+        except TimeoutError:
+            raise ValueError('export timed out waiting for the document to render') from None
+        except ConnectionError:
+            raise ValueError('Chrome stopped during export; check that the browser runs with its sandbox') from None
+        finally:
+            parent.close()  # Chromium exits on pipe EOF. Bound cleanup even on failure.
+            for attempt in range(100):
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    break
+                if attempt == 60:
+                    os.killpg(pid, signal.SIGTERM)
+                time.sleep(.025)
+            else:
+                os.killpg(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+
+
+def export_document(bundle, store, args, destination):
+    if not hasattr(os, 'O_DIRECTORY'):
+        raise ValueError('CLI export requires POSIX directory descriptors')
+    # Keep the directory alive throughout rendering. A stat snapshot alone
+    # cannot distinguish a new directory that reuses the old one's inode.
+    parent = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            os.stat(destination.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError(f'{destination} already exists; choose another output with -o')
+        data = render_export(bundle, store, args)
+        publish_export(destination, data, parent_fd=parent)
+    finally:
+        os.close(parent)
+    print('Exported ' + safe_terminal(destination))
+    return 0
+
+
+def render_export(bundle, store, args):
+    args.no_watch = args.offline = True
+    with (tempfile.TemporaryDirectory(prefix='markdown-chrome-') as profile,
+          MarkdownServer(0, bundle, store, args) as server, chrome_session(profile) as call):
+        thread = threading.Thread(target=server.serve_forever, args=(.05,), daemon=True)
+        thread.start()
+        try:
+            url = f'http://127.0.0.1:{server.server_port}{server.prefix}/files/' + urllib.parse.quote(store.initial)
+            target = call('Target.createTarget', url='about:blank')['targetId']
+            session = call('Target.attachToTarget', targetId=target, flatten=True)['sessionId']
+            call('Page.navigate', session, url=url)
+            # Wait for the new document, not the about:blank execution context.
+            for _ in range(250):
+                ready = call('Runtime.evaluate', session, expression='!!window.markdownSnapshot')
+                if ready['result'].get('value'):
+                    break
+                time.sleep(.04)
+            else:
+                raise ValueError('could not load the export renderer')
+            pdf = args.export == 'pdf'
+            result = call('Runtime.evaluate', session, awaitPromise=True, returnByValue=True,
+                          expression='window.markdownSnapshot(' + ('true' if pdf else 'false') + ')')
+            doc = result.get('result', {}).get('value')
+            if not doc or 'exceptionDetails' in result:
+                raise ValueError('could not prepare a complete export; check the document in -ui')
+            if doc['skipped']:
+                print('markdown: omitted %d unavailable or external media item(s)' % doc['skipped'], file=sys.stderr)
+            if pdf:
+                response = call('Page.printToPDF', session, printBackground=True, displayHeaderFooter=False,
+                                preferCSSPageSize=True, generateTaggedPDF=True)
+                data = base64.b64decode(response['data'], validate=True)
+                if not data.startswith(b'%PDF-') or b'%%EOF' not in data[-1024:]:
+                    raise ValueError('incomplete PDF from browser')
+            else:
+                data = doc['html'].encode('utf-8')
+                if not data.startswith(b'<!doctype html>') or not data.endswith(b'</html>'):
+                    raise ValueError('incomplete HTML from browser')
+            if server.token.encode('ascii') in data:
+                raise ValueError('refusing to export a private reader address')
+        finally:
+            server.stopping.set()
+            server.shutdown()
+            thread.join(timeout=2)
+    return data
+
+
+def parsed_document(parser, text, *, collect_anchors=True):
+    # Preserve physical line numbers when skipping front matter, just like the reader.
+    data = text.replace('\r\n', '\n').replace('\r', '\n')
+    if data.startswith('---'):
+        rows = data.split('\n')
+        if rows[0].rstrip() == '---':
+            for i, row in enumerate(rows[1:], 1):
+                if row.rstrip() in ('---', '...'):
+                    data = '\n' * (i+1) + '\n'.join(rows[i+1:])
+                    break
+    tokens = parser.parse(data)
+    headings, anchors, next_suffix = [], set(), {}
+    for i, token in enumerate(tokens):
+        if token.type != 'heading_open':
+            continue
+        title = ''.join(t.content for t in tokens[i+1].children if t.type in ('text', 'code_inline', 'image')).strip()
+        headings.append((token.map[0]+1, int(token.tag[1]), title))
+        if collect_anchors:
+            slug = re.sub(r'[^\w -]', '', title.lower()).replace(' ', '-')
+            key = slug
+            counter = next_suffix.get(slug, 1)
+            while key in anchors:
+                key = f'{slug}-{counter}'
+                counter += 1
+            next_suffix[slug] = counter
+            anchors.add(key)
+    return tokens, headings, anchors
+
+
+def document_report(parser, name, text, args):
+    tokens, headings, anchors = parsed_document(parser, text, collect_anchors=args.lint)
+    if args.toc:
+        for line, level, title in headings:
+            if level <= (args.depth or 6):
+                print('  ' * (level-1) + str(line) + ': ' + safe_terminal(title))
+        return 0
+    if args.stats:
+        words = blocks = tasks = done = 0
+        for i, token in enumerate(tokens):
+            if token.type in ('code_block', 'fence'):
+                blocks += 1
+            if token.type != 'inline':
+                continue
+            task = i >= 2 and tokens[i-2].type == 'list_item_open' and re.match(r'^\[([ xX])\]\s', token.content)
+            if task:
+                tasks += 1
+                done += task[1] != ' '
+            for position, child in enumerate(token.children):
+                if child.type in ('text', 'code_inline'):
+                    content = child.content.removeprefix(task[0]) if task and position == 0 else child.content
+                    words += len(re.findall(r"\w+(?:['’-]\w+)*", content))
+        print(f'Words: {words}\nLines: {len(text.splitlines())}\nReading time: {(words+199)//200} min (200 wpm)\n'
+              f'Headings: {len(headings)}\nCode blocks: {blocks}\nTasks: {done}/{tasks}')
+        return 0
+
+    # Resolve local targets only. Never fetch a URL or read a non-Markdown target.
+    source = None if name == '-' else Path(name).resolve()
+    root = source.parent if source else Path.cwd()
+    store = DocumentStore(root, args.encoding)
+    targets = {source: anchors}
+    seen, warnings = set(), []
+    checks_left = 32 * 1024 * 1024
+    for line, _, title in headings:
+        if title.casefold() in seen:
+            warnings.append((line, 'repeated heading: ' + title))
+        seen.add(title.casefold())
+    for token in tokens:
+        if token.type != 'inline' or not token.map:
+            continue
+        line = token.map[0] + 1
+        for child in token.children:
+            if child.type in ('softbreak', 'hardbreak'):
+                line += 1
+            if child.type not in ('image', 'link_open'):
+                continue
+            image = child.type == 'image'
+            if image and not child.content.strip():
+                warnings.append((line, 'missing alt text'))
+            href = child.attrGet('src' if image else 'href') or ''
+            try:
+                url = urllib.parse.urlsplit(href)
+                if url.scheme or url.netloc:
+                    continue
+                if image and not url.path:
+                    warnings.append((line, 'missing image: ' + (href or '(empty destination)')))
+                    continue
+                target = source
+                if url.path:
+                    target = (root / urllib.parse.unquote(url.path).lstrip('/')).resolve(strict=True)
+                    target.relative_to(root)
+                    if not target.is_file() and not (not image and target.is_dir()):
+                        raise FileNotFoundError
+                fragment = urllib.parse.unquote(url.fragment)
+                if not fragment or image:
+                    continue
+                if target not in targets:
+                    if target.suffix.lower() not in MARKDOWN_SUFFIXES:
+                        continue
+                    if store.root_fd is None:
+                        warnings.append((line, 'anchor check requires secure directory descriptors'))
+                        continue
+                    if checks_left < 0 or len(targets) >= 200:
+                        warnings.append((line, 'anchor check limit reached'))
+                        continue
+                    # Use the same pinned handle for the budget and the bytes.
+                    # Don't let growth after fstat bypass the aggregate limit.
+                    with store.open_resource(target) as handle:
+                        size = os.fstat(handle.fileno()).st_size
+                        checks_left -= size
+                        if checks_left < 0:
+                            warnings.append((line, 'anchor check limit reached'))
+                            continue
+                        data = handle.read(size + 1)
+                        if len(data) != size:
+                            raise ValueError('anchor target changed while reading')
+                    targets[target] = parsed_document(parser, decode_document(data, args.encoding))[2]
+                if fragment not in targets[target]:
+                    warnings.append((line, 'missing anchor #' + fragment))
+            except (OSError, RuntimeError, ValueError):
+                warnings.append((line, 'missing image: ' + href if image else 'missing link: ' + href))
+    for line, reason in sorted(warnings):
+        print(safe_terminal(f'{name}:{line}: {reason}'), file=sys.stderr)
+    return int(bool(warnings))
+
 def argument_parser():
     parser = argparse.ArgumentParser(
-        prog="md",
-        description="Render Markdown in the terminal, or open a complete local browser reader.",
+        prog="markdown",
+        description="Read Markdown in the terminal or browser, or edit with a live preview.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
-  md README.md                       Render in the terminal
-  md -ui README.md                   Open in your browser; Ctrl+C closes server
-  md --app README.md                 Prefer a Chrome/Chromium app window
-  md --pager README.md               Scroll in a terminal pager
-  md --width 100 README.md            Set terminal layout width
-  cat README.md | md                 Render standard input
-  cat README.md | md -ui -            Open standard input in the browser
-  md -ui docs/README.md --root .      Allow assets anywhere in this project
-  md -ui --demo                      Explore the built-in feature showcase
-  md -ui --no-open --port 8765 a.md   Print a URL without opening a browser
-  md -ui --offline README.md         Block external images and media too
+  markdown README.md                        Render in the terminal
+  markdown -ui README.md                    Open in your browser; Ctrl+C closes server
+  markdown -ui --edit README.md             Edit on the left, preview on the right
+  markdown --split --no-autosave README.md   Live preview; save only on request
+  markdown --export pdf README.md           Create README.pdf beside the source
+  markdown --export html README.md          Create one self-contained README.html
+  markdown README.md -o notes.pdf           Infer format from the new output path
+  markdown -ui docs/                        Browse and search Markdown files
+  markdown --split --browse README.md       Other documents open read-only
+  markdown --search "road map" docs/        Search paths, headings and body text
+  markdown --toc --depth 2 README.md        List headings with line numbers
+  markdown --stats README.md                Estimate reading time and count tasks
+  markdown --lint README.md                 Check links and images without rewriting
+  markdown --diff old.md new.md             Compare two files (or use - for stdin)
+  markdown --app README.md                  Prefer a Chrome/Chromium app window
+  markdown --pager README.md                Scroll in a terminal pager
+  markdown --width 100 README.md            Set terminal layout width
+  cat README.md | markdown                  Render standard input
+  cat README.md | markdown -ui -            Open standard input in the browser
+  markdown -ui docs/README.md --root .      Allow assets anywhere in this project
+  markdown -ui --demo                       Explore the built-in feature showcase
+  markdown -ui --no-open --port 8765 a.md   Print a URL without opening a browser
+  markdown -ui --offline README.md          Block external images and media too
 
-Requires Python 3.10+. Dependencies are embedded; no installation or internet
-connection is needed for rendering. Browser mode is read-only and uses a local
-loopback server. Live reload is automatic. Relative links stay inside the
-document's parent directory unless --root expands that boundary.
+Export: CLI export uses installed Chrome or Chromium on POSIX. Destinations are
+never overwritten. Use -o for stdin or --demo. In the browser, Export works on
+the current draft without requiring a save. The HTML is static and needs no
+server, scripts or internet. Both formats embed stills of local images, math
+and diagrams. Remote or unavailable images and audio/video are replaced by
+labels. --root can include sibling assets. Inspect an export before sharing.
+
+Requires Python 3.10+. The renderers are embedded. Browser mode uses a local
+loopback server with live reload. Only --edit or --split (Linux) permits the
+browser to write the named document; no other document can be changed. Linked
+files stay read-only, even with --root. Press Ctrl+C to stop the server.
+Other editors that ignore the lock can still write between the final file
+check and replacement. Avoid editing the same file in another application.
+
+Browse: use -ui DIR (offline) or --browse FILE. Search under the selected root,
+skipping hidden entries, symlinks and node_modules. Search is case-insensitive,
+with a 4 MiB per-file text limit and a 64 MiB scan budget. Table sorting and
+filters change only your view. Checking tasks updates the source in edit mode;
+otherwise progress is temporary. Paste or drop one PNG, JPEG or WebP image
+(up to 4 MiB) into the editor to embed it inline. Selected text becomes alt text.
+
+Editor: Ctrl+S saves. Ctrl+F or Ctrl+H finds and replaces literal text in the
+source. Ctrl+B/I/E/K formats bold, italic, code or links. Ctrl+Shift+7/8/.
+adds numbered lists, bullets or quotes. Ctrl+\\ cycles split, edit and read.
+Drag the divider to resize or double-click to reset. Outline jumps to a
+heading. Sync scroll links the two panes. On a conflict, compare versions
+and download the draft before reloading. Above 300,000 characters or 8,000
+lines, source editing uses plain text without highlighting or line numbers.
 
 Terminal mode renders text formatting, lists, tables, code, and alerts. Math
 and diagram source remains readable; use -ui for graphical rendering. Browser
@@ -504,6 +2698,20 @@ JavaScript applications are not portable Markdown. MDX JavaScript is not run.
     )
     parser.add_argument("files", nargs="*", metavar="FILE", help="Markdown file(s), or - for stdin")
     parser.add_argument("-ui", "--ui", action="store_true", help="render in a local browser")
+    parser.add_argument("--edit", "--split", action="store_true",
+                        help="open a split editor with live preview and autosave (implies -ui)")
+    parser.add_argument("--no-autosave", action="store_true",
+                        help="in --edit mode, save only with the Save button or Ctrl/Command+S")
+    tools = parser.add_mutually_exclusive_group()
+    tools.add_argument('--stats', action='store_true', help='prose counts, estimated reading time and task progress')
+    tools.add_argument('--toc', action='store_true', help='list headings with line numbers')
+    tools.add_argument('--lint', action='store_true', help='check local links, heading anchors and images (exit 1 for warnings)')
+    tools.add_argument('--diff', action='store_true', help='show a unified diff of two documents (one may be -)')
+    parser.add_argument('--depth', type=int, choices=range(1, 7), help='maximum heading level for --toc')
+    parser.add_argument('--browse', action='store_true', help='show Files for this folder or --root (implies -ui)')
+    parser.add_argument('--search', metavar='TEXT', help='search Markdown in a directory by name, heading and text')
+    parser.add_argument('--export', choices=['html', 'pdf'], help='export one offline document with Chrome/Chromium')
+    parser.add_argument('-o', '--output', type=Path, help='new .html or .pdf file (infers export format)')
     parser.add_argument("--app", action="store_true", help="browser mode in a Chrome/Chromium app window when available")
     parser.add_argument("-p", "--pager", action="store_true", help="page terminal output (q to quit)")
     parser.add_argument("--width", type=int, help="terminal width in columns (20–500)")
@@ -512,23 +2720,55 @@ JavaScript applications are not portable Markdown. MDX JavaScript is not run.
     parser.add_argument("--theme", choices=["system", "light", "dark"], default="system", help="initial browser theme (default: system)")
     parser.add_argument("--root", type=Path, help="root allowed for relative links and local media")
     parser.add_argument("--no-open", action="store_true", help="print browser URL without launching it")
-    parser.add_argument("--no-watch", action="store_true", help="disable automatic browser refresh on file changes")
+    parser.add_argument("--no-watch", action="store_true", help="ignore external file changes (editing still previews live)")
     parser.add_argument("--offline", action="store_true", help="also prevent documents loading remote images/media")
     parser.add_argument("--port", type=int, default=0, help="localhost port (default: choose a free port)")
     parser.add_argument("--encoding", default="utf-8-sig", help="input encoding (default: utf-8-sig)")
     parser.add_argument("--demo", action="store_true", help="render the embedded feature showcase")
     parser.add_argument("--licenses", action="store_true", help="print embedded third-party license notices")
-    parser.add_argument("--version", action="version", version="md " + VERSION)
+    parser.add_argument("--version", action="version", version="markdown " + VERSION)
     return parser
 
 
 def main(argv=None):
     if sys.version_info < (3, 10):
-        print("md: Python 3.10 or newer is required.", file=sys.stderr)
+        print("markdown: Python 3.10 or newer is required.", file=sys.stderr)
         return 2
     parser = argument_parser()
     args = parser.parse_args(argv)
-    args.ui = args.ui or args.app
+    args.ui = args.ui or args.app or args.edit or args.browse
+    report = args.stats or args.toc or args.lint
+    if args.depth is not None and not args.toc:
+        parser.error('--depth requires --toc')
+    if (report or args.diff) and (args.ui or args.export or args.output or args.search is not None or args.licenses or args.pager):
+        parser.error('choose one CLI report, export or browser mode')
+    if args.diff and (len(args.files) != 2 or args.files.count('-') > 1 or args.demo):
+        parser.error('--diff requires two documents (at most one stdin)')
+    if report and len(args.files) > 1:
+        parser.error('reports take a single file or stdin')
+    if args.browse and (args.demo or args.licenses or len(args.files) != 1 or args.files[0] == '-'):
+        parser.error('--browse requires one local file or directory')
+    if args.search is not None and (args.ui or args.output or args.export or args.demo or args.licenses
+                                    or len(args.files) != 1 or not args.search.strip()):
+        parser.error('--search requires a nonempty query and one directory')
+    if args.output is not None:
+        suffix = args.output.suffix.lower().lstrip('.')
+        if suffix not in ('html', 'pdf') or args.export and args.export != suffix:
+            parser.error('-o requires a matching .html or .pdf extension')
+        args.export = suffix
+    if args.export:
+        if args.ui or args.licenses or args.no_open or args.port or args.no_watch or args.pager or len(args.files) > 1:
+            parser.error('export accepts one document, without UI or pager options')
+        if not args.output:
+            if not args.files or args.files == ['-']:
+                parser.error('use -o FILE for stdin or demo export')
+            args.output = Path(args.files[0]).with_suffix('.' + args.export)
+    if args.no_autosave and not args.edit:
+        parser.error("--no-autosave requires --edit or --split")
+    if args.edit and (args.demo or args.licenses or len(args.files) != 1 or args.files[0] == "-"):
+        parser.error("--edit requires one local file (not stdin or --demo)")
+    if args.edit and not edit_supported():
+        parser.error("--edit requires Linux with file permission and ACL support; use -ui to read only")
     if args.width is not None and not 20 <= args.width <= 500:
         parser.error("--width must be between 20 and 500")
     if not 0 <= args.port <= 65535:
@@ -537,7 +2777,7 @@ def main(argv=None):
         parser.error("--demo does not accept a filename")
     if args.ui and len(args.files) > 1:
         parser.error("browser mode accepts one file; linked Markdown files open in the same reader")
-    if not args.ui and (args.no_open or args.no_watch or args.offline or args.port or args.root):
+    if not (args.ui or args.export) and (args.no_open or args.no_watch or args.offline or args.port or args.root):
         parser.error("--no-open, --no-watch, --offline, --port, and --root require -ui")
     try:
         codecs.lookup(args.encoding)
@@ -550,29 +2790,62 @@ def main(argv=None):
     if not args.files and not args.demo and not args.licenses and sys.stdin.isatty():
         parser.print_help()
         return 0
+    if args.search is not None:
+        hits, incomplete = find_documents(Path(args.files[0]), args.encoding, args.search)
+        for hit in hits:
+            result = hit['path']
+            if hit['line']:
+                result += f":{hit['line']}: {hit['snippet']}"
+            print(safe_terminal(result))
+        if incomplete:
+            print('markdown: some files skipped or matched by name only (limits or unreadable files)', file=sys.stderr)
+        return 0
+    if args.diff:
+        import difflib
+        left, right = [(read_stdin(args.encoding) if f == '-' else read_document(Path(f), args.encoding))
+                       for f in args.files]
+        for line in difflib.unified_diff(left.splitlines(keepends=True), right.splitlines(keepends=True), *args.files):
+            print(safe_terminal(line.rstrip('\r\n')))
+            if not line.endswith(('\r', '\n')):
+                print('\\ No newline at end of file')
+        return 0
     bundle = Bundle()
     if args.licenses:
         sys.stdout.write(bundle.text("LICENSES.txt"))
         return 0
     demo = bundle.text("demo.md") if args.demo else None
     sources = args.files or ["-"]
-    if args.ui:
+    if args.ui or args.export:
         name = sources[0]
         source = None if demo is not None or name == "-" else Path(name).resolve(strict=True)
+        if source is not None and source.is_dir():
+            if args.edit or args.export:
+                raise ValueError('editing and exporting require one local file, not a directory')
+            if args.root and args.root.resolve() != source:
+                raise ValueError('a directory is its own browsing root')
+            # Directory mode chooses an initial note for the user; never allow it to phone home.
+            args.directory = args.browse = args.offline = True
+            args.root = source
         virtual_text = demo if demo is not None else (read_stdin(args.encoding) if source is None else None)
         root = args.root or (source.parent if source is not None else Path.cwd())
-        store = DocumentStore(root, args.encoding, source, virtual_text, "Markdown-showcase.md" if args.demo else "stdin.md")
+        store = DocumentStore(root, args.encoding, source, virtual_text,
+                              "Markdown-showcase.md" if args.demo else "stdin.md", browse=args.browse)
         store.read(store.initial)
+        if args.export:
+            return export_document(bundle, store, args, args.output)
         return run_ui(bundle, store, args)
     # zipimport loads the embedded pure-Python renderer without touching the
     # user's Python environment. Its private temporary archive is removed on exit.
-    with tempfile.TemporaryDirectory(prefix="md-render-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="markdown-render-") as temporary:
         archive_path = Path(temporary) / "renderer.zip"
         archive_path.write_bytes(bundle.data)
         sys.path.insert(0, str(archive_path) + "/python")
         from terminal_renderer import terminal_render
         for index, name in enumerate(sources):
             text = demo if demo is not None else (read_stdin(args.encoding) if name == "-" else read_document(Path(name), args.encoding))
+            if report:
+                from terminal_renderer import _Renderer
+                return document_report(_Renderer().parser, name, text, args)
             if index:
                 print()
             title = safe_terminal(name) if len(sources) > 1 else None
@@ -584,7 +2857,7 @@ def main(argv=None):
 
 # The base64 archive below contains audited, pinned rendering dependencies,
 # browser assets, the terminal renderer, a demo, and all license notices.
-# It is data, not a download/bootstrap command. Run md --licenses for versions.
+# It is data, not a download/bootstrap command. Run markdown --licenses for versions.
 BUNDLE_BASE64 = """
 UEsDBBQAAAAIAPKTjl0y/jivEx4AANRmAAAbAAAAcHl0aG9uL3Rlcm1pbmFsX3JlbmRlcmVyLnB5tT3tduO2lf/1FCyz25ATmbGn
 3aRRoqTujDPx6WQ8x3a62ZVVmaIgiTFFqiQ1tjvjnn2E3X/7ex9tn2TvBwACJCh7erpzjiWKAC4uLu4XLi4wvu+fi3gRzzMx9JIi
@@ -74380,5 +76653,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         raise SystemExit(130)
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
-        print("md: " + safe_terminal(error), file=sys.stderr)
+        print("markdown: " + safe_terminal(error), file=sys.stderr)
         raise SystemExit(1)
